@@ -1,0 +1,651 @@
+---
+title: "02_causal_analysis"
+format: html
+editor: visual
+---
+
+## Packages
+
+```{r}
+# Load required packages
+library(dplyr)  # Data manipulation
+library(survey) # Survey-weighted analysis
+library(broom)  # Add model results to data frames
+```
+
+## Load Clean Data and Define Survey Design
+
+```{r}
+# Load the cleaned NHANES analytic dataset
+nhanesdat_clean <- readRDS("../data/nhanes_clean.rds")
+
+# Define the NHANES complex survey design
+nhanesDesign <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMECPRP,
+  nest = TRUE,
+  data = nhanesdat_clean
+)
+
+summary(nhanesDesign)
+```
+
+## Inverse Probability of Treatment Weighting with Survey Weights
+
+### Estimate Propensity Scores and Calculate IPTW
+
+```{r}
+# Estimate the probability of household smoking exposure
+mod_svy_pred_A <- svyglm(
+  formula = factor(smk_cat) ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+    factor(RIDRETH1) + factor(poverty_cat),
+  family = quasibinomial(),
+  design = nhanesDesign
+)
+
+# Add propensity scores and calculate inverse probability weights
+new_data_svy_ipw <- broom::augment_columns(
+  mod_svy_pred_A,
+  nhanesdat_clean,
+  type.predict = "response"
+) %>%
+  rename(propensity = .fitted) %>%
+  mutate(
+    iptw = (smk_cat / propensity) +
+      ((1 - smk_cat) / (1 - propensity))
+  )
+```
+
+### Define the IPTW Survey Design
+
+```{r}
+# Combine the NHANES examination weights with the IPTW values
+nhanesDesign_iptw <- svydesign(
+  id = ~SDMVPSU,
+  strata = ~SDMVSTRA,
+  weights = ~WTMECPRP * iptw,
+  nest = TRUE,
+  data = new_data_svy_ipw
+)
+```
+
+### Diastolic Blood Pressure Outcome
+
+```{r}
+# Fit the IPTW and survey-weighted model for diastolic blood pressure
+mod_svy_iptw_dbp <- svyglm(
+  formula = avg_diastolic_bp ~ factor(smk_cat),
+  design = nhanesDesign_iptw
+)
+
+# Display the model summary and 95% confidence intervals
+(summary_model_svy_dbp_iptw <- summary(mod_svy_iptw_dbp))
+(confint_model_svy_dbp_iptw <- confint(mod_svy_iptw_dbp))
+```
+
+### Systolic Blood Pressure Outcome
+
+```{r}
+# Fit the IPTW and survey-weighted model for systolic blood pressure
+mod_svy_iptw_sbp <- svyglm(
+  formula = avg_systolic_bp ~ factor(smk_cat),
+  design = nhanesDesign_iptw
+)
+
+# Display the model summary and 95% confidence intervals
+(summary_model_svy_sbp_iptw <- summary(mod_svy_iptw_sbp))
+(confint_model_svy_sbp_iptw <- confint(mod_svy_iptw_sbp))
+```
+
+## G-Formula Estimation without Survey Weights
+
+### Diastolic Blood Pressure Outcome
+
+```{r}
+# Set the number of Monte Carlo iterations and random seed
+msize <- 250
+set.seed(234)
+
+# Create vectors to store scenario-specific results
+dbpmean_NC <- dbpmean_x0 <- dbpmean_x1 <- numeric(msize)
+
+# Fit the baseline outcome model
+mod_dbp_gform <- glm(
+  formula = avg_diastolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+    factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+  family = gaussian(),
+  data = nhanesdat_clean
+)
+
+# Simulate outcomes under the natural course and both exposure scenarios
+for (m in seq_len(msize)) {
+  # Natural-course scenario
+  sample.NC <- nhanesdat_clean
+  sample.NC$dbp_sim <- rnorm(
+    nrow(sample.NC),
+    predict(object = mod_dbp_gform, newdata = sample.NC),
+    1
+  )
+  dbpmean_NC[m] <- mean(sample.NC$dbp_sim)
+
+  # No household smoking exposure (smk_cat = 0)
+  sample_x0 <- nhanesdat_clean
+  sample_x0$smk_cat <- 0
+  sample_x0$dbp_sim <- rnorm(
+    nrow(sample_x0),
+    predict(object = mod_dbp_gform, newdata = sample_x0),
+    1
+  )
+  dbpmean_x0[m] <- mean(sample_x0$dbp_sim)
+
+  # Household smoking exposure (smk_cat = 1)
+  sample_x1 <- nhanesdat_clean
+  sample_x1$smk_cat <- 1
+  sample_x1$dbp_sim <- rnorm(
+    nrow(sample_x1),
+    predict(object = mod_dbp_gform, newdata = sample_x1),
+    1
+  )
+  dbpmean_x1[m] <- mean(sample_x1$dbp_sim)
+}
+
+# Calculate the natural-course mean and population average treatment effect
+(mean_NC <- mean(dbpmean_NC))
+(pate_gform_dbp <- mean(dbpmean_x1) - mean(dbpmean_x0))
+```
+
+### Bootstrap Confidence Interval for Diastolic Blood Pressure
+
+```{r}
+# Set bootstrap and Monte Carlo parameters
+set.seed(789)
+bsize <- 1000
+msize <- 250
+
+# Initialize storage vectors
+dbpmean_NC <- dbpmean_x0 <- dbpmean_x1 <- numeric(msize)
+boot.pate_gform_dbp <- numeric(bsize)
+
+# Bootstrap the population average treatment effect
+for (bs in seq_len(bsize)) {
+  # Draw a bootstrap sample
+  boot.dat <- nhanesdat_clean[
+    sample(
+      seq_len(nrow(nhanesdat_clean)),
+      size = nrow(nhanesdat_clean),
+      replace = TRUE
+    ),
+  ]
+
+  # Fit the outcome model with error handling
+  mod_dbp_gform <- try(
+    glm(
+      formula = avg_diastolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+        factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+      family = gaussian(),
+      data = boot.dat
+    ),
+    silent = TRUE
+  )
+
+  # Skip bootstrap samples for which the model cannot be estimated
+  if (inherits(mod_dbp_gform, "try-error")) {
+    boot.pate_gform_dbp[bs] <- NA
+    next
+  }
+
+  # Simulate outcomes under all three scenarios
+  for (m in seq_len(msize)) {
+    sample.NC <- boot.dat
+    sample.NC$dbp_sim <- rnorm(
+      nrow(sample.NC),
+      predict(object = mod_dbp_gform, newdata = sample.NC),
+      1
+    )
+    dbpmean_NC[m] <- mean(sample.NC$dbp_sim)
+
+    sample_x0 <- boot.dat
+    sample_x0$smk_cat <- 0
+    sample_x0$dbp_sim <- rnorm(
+      nrow(sample_x0),
+      predict(object = mod_dbp_gform, newdata = sample_x0),
+      1
+    )
+    dbpmean_x0[m] <- mean(sample_x0$dbp_sim)
+
+    sample_x1 <- boot.dat
+    sample_x1$smk_cat <- 1
+    sample_x1$dbp_sim <- rnorm(
+      nrow(sample_x1),
+      predict(object = mod_dbp_gform, newdata = sample_x1),
+      1
+    )
+    dbpmean_x1[m] <- mean(sample_x1$dbp_sim)
+  }
+
+  # Store the bootstrap population average treatment effect
+  boot.pate_gform_dbp[bs] <- mean(dbpmean_x1) - mean(dbpmean_x0)
+}
+
+# Display the bootstrap distribution, mean estimate, and percentile interval
+boot.pate_gform_dbp
+(ate_estimate <- mean(boot.pate_gform_dbp, na.rm = TRUE))
+(ci_lower <- quantile(boot.pate_gform_dbp, 0.025, na.rm = TRUE))
+(ci_upper <- quantile(boot.pate_gform_dbp, 0.975, na.rm = TRUE))
+```
+
+### Systolic Blood Pressure Outcome
+
+```{r}
+# Set the number of Monte Carlo iterations and random seed
+msize <- 250
+set.seed(234)
+
+# Create vectors to store scenario-specific results
+sbpmean_NC <- sbpmean_x0 <- sbpmean_x1 <- numeric(msize)
+
+# Fit the baseline outcome model
+mod_sbp_gform <- glm(
+  formula = avg_systolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+    factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+  family = gaussian(),
+  data = nhanesdat_clean
+)
+
+# Simulate outcomes under the natural course and both exposure scenarios
+for (m in seq_len(msize)) {
+  # Natural-course scenario
+  sample.NC <- nhanesdat_clean
+  sample.NC$sbp_sim <- rnorm(
+    nrow(sample.NC),
+    predict(object = mod_sbp_gform, newdata = sample.NC),
+    1
+  )
+  sbpmean_NC[m] <- mean(sample.NC$sbp_sim)
+
+  # No household smoking exposure (smk_cat = 0)
+  sample_x0 <- nhanesdat_clean
+  sample_x0$smk_cat <- 0
+  sample_x0$sbp_sim <- rnorm(
+    nrow(sample_x0),
+    predict(object = mod_sbp_gform, newdata = sample_x0),
+    1
+  )
+  sbpmean_x0[m] <- mean(sample_x0$sbp_sim)
+
+  # Household smoking exposure (smk_cat = 1)
+  sample_x1 <- nhanesdat_clean
+  sample_x1$smk_cat <- 1
+  sample_x1$sbp_sim <- rnorm(
+    nrow(sample_x1),
+    predict(object = mod_sbp_gform, newdata = sample_x1),
+    1
+  )
+  sbpmean_x1[m] <- mean(sample_x1$sbp_sim)
+}
+
+# Calculate the natural-course mean and population average treatment effect
+(mean_NC_sbp <- mean(sbpmean_NC))
+(pate_gform_sbp <- mean(sbpmean_x1) - mean(sbpmean_x0))
+```
+
+### Bootstrap Confidence Interval for Systolic Blood Pressure
+
+```{r}
+# Set bootstrap and Monte Carlo parameters
+set.seed(789)
+bsize <- 1000
+msize <- 250
+
+# Initialize storage vectors
+sbpmean_NC <- sbpmean_x0 <- sbpmean_x1 <- numeric(msize)
+boot.pate_gform_sbp <- numeric(bsize)
+
+# Bootstrap the population average treatment effect
+for (bs in seq_len(bsize)) {
+  # Draw a bootstrap sample
+  boot.dat <- nhanesdat_clean[
+    sample(
+      seq_len(nrow(nhanesdat_clean)),
+      size = nrow(nhanesdat_clean),
+      replace = TRUE
+    ),
+  ]
+
+  # Fit the outcome model with error handling
+  mod_sbp_gform <- try(
+    glm(
+      formula = avg_systolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+        factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+      family = gaussian(),
+      data = boot.dat
+    ),
+    silent = TRUE
+  )
+
+  # Skip bootstrap samples for which the model cannot be estimated
+  if (inherits(mod_sbp_gform, "try-error")) {
+    boot.pate_gform_sbp[bs] <- NA
+    next
+  }
+
+  # Simulate outcomes under all three scenarios
+  for (m in seq_len(msize)) {
+    sample.NC <- boot.dat
+    sample.NC$sbp_sim <- rnorm(
+      nrow(sample.NC),
+      predict(object = mod_sbp_gform, newdata = sample.NC),
+      1
+    )
+    sbpmean_NC[m] <- mean(sample.NC$sbp_sim)
+
+    sample_x0 <- boot.dat
+    sample_x0$smk_cat <- 0
+    sample_x0$sbp_sim <- rnorm(
+      nrow(sample_x0),
+      predict(object = mod_sbp_gform, newdata = sample_x0),
+      1
+    )
+    sbpmean_x0[m] <- mean(sample_x0$sbp_sim)
+
+    sample_x1 <- boot.dat
+    sample_x1$smk_cat <- 1
+    sample_x1$sbp_sim <- rnorm(
+      nrow(sample_x1),
+      predict(object = mod_sbp_gform, newdata = sample_x1),
+      1
+    )
+    sbpmean_x1[m] <- mean(sample_x1$sbp_sim)
+  }
+
+  # Store the bootstrap population average treatment effect
+  boot.pate_gform_sbp[bs] <- mean(sbpmean_x1) - mean(sbpmean_x0)
+}
+
+# Display the bootstrap distribution, mean estimate, and percentile interval
+boot.pate_gform_sbp
+(ate_estimate_sbp <- mean(boot.pate_gform_sbp, na.rm = TRUE))
+(ci_lower_sbp <- quantile(boot.pate_gform_sbp, 0.025, na.rm = TRUE))
+(ci_upper_sbp <- quantile(boot.pate_gform_sbp, 0.975, na.rm = TRUE))
+```
+
+## G-Formula Estimation with Survey Weights
+
+### Diastolic Blood Pressure Outcome
+
+```{r}
+# Set the number of Monte Carlo iterations and random seed
+msize <- 250
+set.seed(234)
+
+# Create vectors to store scenario-specific results
+dbpmean_NC <- dbpmean_x0 <- dbpmean_x1 <- numeric(msize)
+
+# Fit the survey-weighted baseline outcome model
+mod_dbp_gform <- svyglm(
+  formula = avg_diastolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+    factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+  design = nhanesDesign
+)
+
+# Simulate outcomes under the natural course and both exposure scenarios
+for (m in seq_len(msize)) {
+  sample.NC <- nhanesdat_clean
+  sample.NC$dbp_sim <- rnorm(
+    nrow(sample.NC),
+    predict(object = mod_dbp_gform, newdata = sample.NC),
+    1
+  )
+  dbpmean_NC[m] <- mean(sample.NC$dbp_sim)
+
+  sample_x0 <- nhanesdat_clean
+  sample_x0$smk_cat <- 0
+  sample_x0$dbp_sim <- rnorm(
+    nrow(sample_x0),
+    predict(object = mod_dbp_gform, newdata = sample_x0),
+    1
+  )
+  dbpmean_x0[m] <- mean(sample_x0$dbp_sim)
+
+  sample_x1 <- nhanesdat_clean
+  sample_x1$smk_cat <- 1
+  sample_x1$dbp_sim <- rnorm(
+    nrow(sample_x1),
+    predict(object = mod_dbp_gform, newdata = sample_x1),
+    1
+  )
+  dbpmean_x1[m] <- mean(sample_x1$dbp_sim)
+}
+
+# Calculate the natural-course mean and population average treatment effect
+(mean_NC <- mean(dbpmean_NC))
+(pate_gform_dbp <- mean(dbpmean_x1) - mean(dbpmean_x0))
+```
+
+### Bootstrap Confidence Interval for Diastolic Blood Pressure
+
+```{r}
+# Set bootstrap and Monte Carlo parameters
+set.seed(789)
+bsize <- 1000
+msize <- 250
+
+# Initialize storage vectors
+dbpmean_NC <- dbpmean_x0 <- dbpmean_x1 <- numeric(msize)
+boot.pate_gform_dbp <- numeric(bsize)
+
+# Bootstrap the survey-weighted population average treatment effect
+for (bs in seq_len(bsize)) {
+  # Draw a bootstrap sample
+  boot.dat <- nhanesdat_clean[
+    sample(
+      seq_len(nrow(nhanesdat_clean)),
+      size = nrow(nhanesdat_clean),
+      replace = TRUE
+    ),
+  ]
+
+  # Define a survey design for the bootstrap sample
+  nhanesDesign_gboot <- svydesign(
+    id = ~SDMVPSU,
+    strata = ~SDMVSTRA,
+    weights = ~WTMECPRP,
+    nest = TRUE,
+    data = boot.dat
+  )
+
+  # Fit the survey-weighted outcome model with error handling
+  mod_dbp_gform <- try(
+    svyglm(
+      formula = avg_diastolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+        factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+      design = nhanesDesign_gboot
+    ),
+    silent = TRUE
+  )
+
+  # Skip bootstrap samples for which the model cannot be estimated
+  if (inherits(mod_dbp_gform, "try-error")) {
+    boot.pate_gform_dbp[bs] <- NA
+    next
+  }
+
+  # Simulate outcomes under all three scenarios
+  for (m in seq_len(msize)) {
+    sample.NC <- boot.dat
+    sample.NC$dbp_sim <- rnorm(
+      nrow(sample.NC),
+      predict(object = mod_dbp_gform, newdata = sample.NC),
+      1
+    )
+    dbpmean_NC[m] <- mean(sample.NC$dbp_sim)
+
+    sample_x0 <- boot.dat
+    sample_x0$smk_cat <- 0
+    sample_x0$dbp_sim <- rnorm(
+      nrow(sample_x0),
+      predict(object = mod_dbp_gform, newdata = sample_x0),
+      1
+    )
+    dbpmean_x0[m] <- mean(sample_x0$dbp_sim)
+
+    sample_x1 <- boot.dat
+    sample_x1$smk_cat <- 1
+    sample_x1$dbp_sim <- rnorm(
+      nrow(sample_x1),
+      predict(object = mod_dbp_gform, newdata = sample_x1),
+      1
+    )
+    dbpmean_x1[m] <- mean(sample_x1$dbp_sim)
+  }
+
+  # Store the bootstrap population average treatment effect
+  boot.pate_gform_dbp[bs] <- mean(dbpmean_x1) - mean(dbpmean_x0)
+}
+
+# Display the bootstrap distribution, mean estimate, and percentile interval
+boot.pate_gform_dbp
+(ate_estimate <- mean(boot.pate_gform_dbp, na.rm = TRUE))
+(ci_lower <- quantile(boot.pate_gform_dbp, 0.025, na.rm = TRUE))
+(ci_upper <- quantile(boot.pate_gform_dbp, 0.975, na.rm = TRUE))
+```
+
+### Systolic Blood Pressure Outcome
+
+```{r}
+# Set the number of Monte Carlo iterations and random seed
+msize <- 250
+set.seed(234)
+
+# Create vectors to store scenario-specific results
+sbpmean_NC <- sbpmean_x0 <- sbpmean_x1 <- numeric(msize)
+
+# Fit the survey-weighted baseline outcome model
+mod_sbp_gform <- svyglm(
+  formula = avg_systolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+    factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+  design = nhanesDesign
+)
+
+# Simulate outcomes under the natural course and both exposure scenarios
+for (m in seq_len(msize)) {
+  sample.NC <- nhanesdat_clean
+  sample.NC$sbp_sim <- rnorm(
+    nrow(sample.NC),
+    predict(object = mod_sbp_gform, newdata = sample.NC),
+    1
+  )
+  sbpmean_NC[m] <- mean(sample.NC$sbp_sim)
+
+  sample_x0 <- nhanesdat_clean
+  sample_x0$smk_cat <- 0
+  sample_x0$sbp_sim <- rnorm(
+    nrow(sample_x0),
+    predict(object = mod_sbp_gform, newdata = sample_x0),
+    1
+  )
+  sbpmean_x0[m] <- mean(sample_x0$sbp_sim)
+
+  sample_x1 <- nhanesdat_clean
+  sample_x1$smk_cat <- 1
+  sample_x1$sbp_sim <- rnorm(
+    nrow(sample_x1),
+    predict(object = mod_sbp_gform, newdata = sample_x1),
+    1
+  )
+  sbpmean_x1[m] <- mean(sample_x1$sbp_sim)
+}
+
+# Calculate the natural-course mean and population average treatment effect
+(mean_NC_sbp <- mean(sbpmean_NC))
+(pate_gform_sbp <- mean(sbpmean_x1) - mean(sbpmean_x0))
+```
+
+### Bootstrap Confidence Interval for Systolic Blood Pressure
+
+```{r}
+# Set bootstrap and Monte Carlo parameters
+set.seed(789)
+bsize <- 1000
+msize <- 250
+
+# Initialize storage vectors
+sbpmean_NC <- sbpmean_x0 <- sbpmean_x1 <- numeric(msize)
+boot.pate_gform_sbp <- numeric(bsize)
+
+# Bootstrap the survey-weighted population average treatment effect
+for (bs in seq_len(bsize)) {
+  # Draw a bootstrap sample
+  boot.dat <- nhanesdat_clean[
+    sample(
+      seq_len(nrow(nhanesdat_clean)),
+      size = nrow(nhanesdat_clean),
+      replace = TRUE
+    ),
+  ]
+
+  # Define a survey design for the bootstrap sample
+  nhanesDesign_gboot <- svydesign(
+    id = ~SDMVPSU,
+    strata = ~SDMVSTRA,
+    weights = ~WTMECPRP,
+    nest = TRUE,
+    data = boot.dat
+  )
+
+  # Fit the survey-weighted outcome model with error handling
+  mod_sbp_gform <- try(
+    svyglm(
+      formula = avg_systolic_bp ~ factor(smk_cat) + factor(RIAGENDR) +
+        factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat),
+      design = nhanesDesign_gboot
+    ),
+    silent = TRUE
+  )
+
+  # Skip bootstrap samples for which the model cannot be estimated
+  if (inherits(mod_sbp_gform, "try-error")) {
+    boot.pate_gform_sbp[bs] <- NA
+    next
+  }
+
+  # Simulate outcomes under all three scenarios
+  for (m in seq_len(msize)) {
+    sample.NC <- boot.dat
+    sample.NC$sbp_sim <- rnorm(
+      nrow(sample.NC),
+      predict(object = mod_sbp_gform, newdata = sample.NC),
+      1
+    )
+    sbpmean_NC[m] <- mean(sample.NC$sbp_sim)
+
+    sample_x0 <- boot.dat
+    sample_x0$smk_cat <- 0
+    sample_x0$sbp_sim <- rnorm(
+      nrow(sample_x0),
+      predict(object = mod_sbp_gform, newdata = sample_x0),
+      1
+    )
+    sbpmean_x0[m] <- mean(sample_x0$sbp_sim)
+
+    sample_x1 <- boot.dat
+    sample_x1$smk_cat <- 1
+    sample_x1$sbp_sim <- rnorm(
+      nrow(sample_x1),
+      predict(object = mod_sbp_gform, newdata = sample_x1),
+      1
+    )
+    sbpmean_x1[m] <- mean(sample_x1$sbp_sim)
+  }
+
+  # Store the bootstrap population average treatment effect
+  boot.pate_gform_sbp[bs] <- mean(sbpmean_x1) - mean(sbpmean_x0)
+}
+
+# Display the bootstrap distribution, mean estimate, and percentile interval
+boot.pate_gform_sbp
+(ate_estimate_sbp <- mean(boot.pate_gform_sbp, na.rm = TRUE))
+(ci_lower_sbp <- quantile(boot.pate_gform_sbp, 0.025, na.rm = TRUE))
+(ci_upper_sbp <- quantile(boot.pate_gform_sbp, 0.975, na.rm = TRUE))
+```
