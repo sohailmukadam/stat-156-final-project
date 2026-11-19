@@ -1,0 +1,608 @@
+---
+title: "02_causal_analysis"
+format: html
+editor: visual
+---
+
+## Packages
+
+```{r}
+# Load required packages
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(tibble)
+library(ggplot2)
+library(knitr)
+library(ranger)
+library(xgboost)
+```
+
+## Load Clean Data
+
+```{r}
+# Load the cleaned NHANES analytic dataset
+nhanesdat_clean <- readRDS("../data/nhanes_clean.rds")
+
+# Keep complete observations for the exposure, outcomes, and covariates
+analysis_data <- nhanesdat_clean %>%
+  select(
+    smk_cat,
+    avg_diastolic_bp,
+    avg_systolic_bp,
+    RIAGENDR,
+    RIDAGEYR,
+    RIDRETH1,
+    poverty_cat
+  ) %>%
+  filter(if_all(everything(), ~ !is.na(.x))) %>%
+  mutate(
+    A = as.integer(as.character(smk_cat)),
+    RIAGENDR = factor(RIAGENDR),
+    RIDAGEYR = factor(RIDAGEYR),
+    RIDRETH1 = factor(RIDRETH1),
+    poverty_cat = factor(poverty_cat)
+  )
+
+# Confirm that household smoking exposure is coded 0/1
+stopifnot(identical(sort(unique(analysis_data$A)), c(0L, 1L)))
+
+# This analysis does not use NHANES survey weights
+table(analysis_data$A)
+```
+
+## Define AIPW Functions
+
+```{r}
+# Set analysis parameters
+set.seed(234)
+bsize <- 500
+vfolds <- 5
+ps_lower <- 0.01
+
+# Propensity-score methods
+ps_methods <- c(
+  "Logistic regression",
+  "Random forest",
+  "Gradient boosting"
+)
+
+# Create the covariate design matrix
+covariate_formula <- ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+  factor(RIDRETH1) + factor(poverty_cat)
+
+make_x <- function(data) {
+  x <- model.matrix(covariate_formula, data = data)
+  x <- x[, colnames(x) != "(Intercept)", drop = FALSE]
+
+  # ranger requires legal column names
+  colnames(x) <- make.names(colnames(x), unique = TRUE)
+  storage.mode(x) <- "double"
+  x
+}
+
+# Bound propensity scores away from 0 and 1
+bound_ps <- function(p, lower = ps_lower) {
+  pmin(pmax(as.numeric(p), lower), 1 - lower)
+}
+
+# Estimate propensity scores
+fit_ps_predict <- function(method, train, newdata, seed = 234) {
+  set.seed(seed)
+
+  if (method == "Logistic regression") {
+    mod_ps <- glm(
+      A ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+        factor(RIDRETH1) + factor(poverty_cat),
+      family = binomial(),
+      data = train
+    )
+
+    return(
+      as.numeric(predict(mod_ps, newdata = newdata, type = "response"))
+    )
+  }
+
+  x_train <- as.data.frame(make_x(train))
+  x_new <- as.data.frame(make_x(newdata))
+
+  if (method == "Random forest") {
+    rf_data <- x_train
+    rf_data$A_factor <- factor(train$A, levels = c(0, 1))
+
+    mod_ps <- ranger(
+      A_factor ~ .,
+      data = rf_data,
+      probability = TRUE,
+      num.trees = 1000,
+      min.node.size = 10,
+      seed = seed
+    )
+
+    return(
+      as.numeric(predict(mod_ps, data = x_new)$predictions[, "1"])
+    )
+  }
+
+  if (method == "Gradient boosting") {
+    dtrain <- xgb.DMatrix(
+      data = as.matrix(x_train),
+      label = as.numeric(train$A)
+    )
+    dnew <- xgb.DMatrix(data = as.matrix(x_new))
+
+    mod_ps <- xgb.train(
+      params = list(
+        objective = "binary:logistic",
+        eval_metric = "logloss",
+        max_depth = 3,
+        eta = 0.03,
+        min_child_weight = 5,
+        subsample = 0.8,
+        colsample_bytree = 0.8,
+        nthread = 1,
+        seed = as.integer(seed %% .Machine$integer.max)
+      ),
+      data = dtrain,
+      nrounds = 300,
+      verbose = 0
+    )
+
+    return(as.numeric(predict(mod_ps, dnew)))
+  }
+}
+
+# Fit the ordinary parametric outcome model
+fit_outcome_model <- function(outcome, train, newdata) {
+  outcome_formula <- as.formula(paste0(
+    outcome,
+    " ~ A + factor(RIAGENDR) + factor(RIDAGEYR) + ",
+    "factor(RIDRETH1) + factor(poverty_cat)"
+  ))
+
+  mod_outcome <- lm(outcome_formula, data = train)
+
+  newdata_x0 <- newdata
+  newdata_x1 <- newdata
+  newdata_x0$A <- 0L
+  newdata_x1$A <- 1L
+
+  list(
+    m0 = as.numeric(predict(mod_outcome, newdata = newdata_x0)),
+    m1 = as.numeric(predict(mod_outcome, newdata = newdata_x1))
+  )
+}
+
+# Fit the machine-learning outcome model
+fit_ml_outcome_model <- function(outcome, train, newdata, seed = 234) {
+  set.seed(seed)
+
+  x_train <- as.data.frame(make_x(train))
+  x_train$A <- train$A
+  x_train$Y <- train[[outcome]]
+
+  mod_outcome <- ranger(
+    Y ~ .,
+    data = x_train,
+    num.trees = 1000,
+    min.node.size = 5,
+    seed = seed
+  )
+
+  x_new <- as.data.frame(make_x(newdata))
+  newdata_x0 <- x_new
+  newdata_x1 <- x_new
+  newdata_x0$A <- 0L
+  newdata_x1$A <- 1L
+
+  list(
+    m0 = as.numeric(predict(mod_outcome, data = newdata_x0)$predictions),
+    m1 = as.numeric(predict(mod_outcome, data = newdata_x1)$predictions)
+  )
+}
+
+# Calculate the AIPW pseudo-outcome
+aipw_score <- function(y, a, e, m0, m1) {
+  m1 - m0 +
+    a * (y - m1) / e -
+    (1 - a) * (y - m0) / (1 - e)
+}
+
+# Fit ordinary AIPW once
+ordinary_aipw <- function(data, outcome, ps_method, seed = 234) {
+  propensity <- bound_ps(
+    fit_ps_predict(ps_method, data, data, seed = seed)
+  )
+
+  outcome_predictions <- fit_outcome_model(outcome, data, data)
+
+  pseudo_outcome <- aipw_score(
+    y = data[[outcome]],
+    a = data$A,
+    e = propensity,
+    m0 = outcome_predictions$m0,
+    m1 = outcome_predictions$m1
+  )
+
+  mean(pseudo_outcome)
+}
+
+# Bootstrap ordinary AIPW confidence intervals
+bootstrap_aipw <- function(data, outcome, ps_method, bsize = 500, seed = 789) {
+  set.seed(seed)
+  n <- nrow(data)
+  boot_seeds <- sample.int(.Machine$integer.max, bsize)
+
+  estimates <- map_dbl(seq_len(bsize), function(bs) {
+    boot_index <- sample(seq_len(n), size = n, replace = TRUE)
+    boot_data <- data[boot_index, , drop = FALSE]
+
+    tryCatch(
+      ordinary_aipw(
+        boot_data,
+        outcome,
+        ps_method,
+        seed = boot_seeds[bs]
+      ),
+      error = function(e) NA_real_
+    )
+  })
+
+  estimates <- estimates[is.finite(estimates)]
+
+  if (length(estimates) < 0.80 * bsize) {
+    stop("Fewer than 80% of the bootstrap models were successfully estimated.")
+  }
+
+  list(
+    se = sd(estimates),
+    lower = unname(quantile(estimates, 0.025)),
+    upper = unname(quantile(estimates, 0.975)),
+    successful = length(estimates)
+  )
+}
+
+# Create stratified folds for cross-fitting
+make_folds <- function(a, v = 5, seed = 234) {
+  set.seed(seed)
+  fold_id <- integer(length(a))
+
+  for (exposure in c(0L, 1L)) {
+    index <- sample(which(a == exposure))
+    fold_id[index] <- rep(seq_len(v), length.out = length(index))
+  }
+
+  fold_id
+}
+
+# Fit the cross-fitted machine-learning AIPW estimator
+crossfit_aipw <- function(data, outcome, ps_method, v = 5, seed = 234) {
+  n <- nrow(data)
+  fold_id <- make_folds(data$A, v = v, seed = seed)
+
+  propensity <- m0 <- m1 <- rep(NA_real_, n)
+
+  for (fold in seq_len(v)) {
+    test_index <- which(fold_id == fold)
+    train_index <- which(fold_id != fold)
+
+    train_data <- data[train_index, , drop = FALSE]
+    test_data <- data[test_index, , drop = FALSE]
+
+    propensity[test_index] <- bound_ps(
+      fit_ps_predict(
+        ps_method,
+        train_data,
+        test_data,
+        seed = seed + 1000L * fold
+      )
+    )
+
+    outcome_predictions <- fit_ml_outcome_model(
+      outcome,
+      train_data,
+      test_data,
+      seed = seed + 2000L * fold
+    )
+
+    m0[test_index] <- outcome_predictions$m0
+    m1[test_index] <- outcome_predictions$m1
+  }
+
+  pseudo_outcome <- aipw_score(
+    y = data[[outcome]],
+    a = data$A,
+    e = propensity,
+    m0 = m0,
+    m1 = m1
+  )
+
+  estimate <- mean(pseudo_outcome)
+  se <- sd(pseudo_outcome) / sqrt(n)
+
+  tibble(
+    estimate = estimate,
+    se = se,
+    lower = estimate - qnorm(0.975) * se,
+    upper = estimate + qnorm(0.975) * se
+  )
+}
+```
+
+## Propensity Score Diagnostics without Survey Weights
+
+```{r}
+# Estimate propensity scores using all three approaches
+propensity_data <- map_dfr(seq_along(ps_methods), function(j) {
+  ps_method <- ps_methods[j]
+
+  propensity <- bound_ps(
+    fit_ps_predict(
+      ps_method,
+      analysis_data,
+      analysis_data,
+      seed = 234 + j
+    )
+  )
+
+  tibble(
+    ps_method = ps_method,
+    exposure = factor(
+      analysis_data$A,
+      levels = c(0, 1),
+      labels = c("Unexposed", "Exposed")
+    ),
+    propensity = propensity,
+    iptw = if_else(
+      analysis_data$A == 1,
+      1 / propensity,
+      1 / (1 - propensity)
+    )
+  )
+})
+
+# Summarize propensity scores and inverse probability weights
+propensity_summary <- propensity_data %>%
+  group_by(ps_method) %>%
+  summarise(
+    minimum_ps = min(propensity),
+    median_ps = median(propensity),
+    maximum_ps = max(propensity),
+    maximum_iptw = max(iptw),
+    effective_sample_size = sum(iptw)^2 / sum(iptw^2),
+    .groups = "drop"
+  )
+
+propensity_summary
+```
+
+```{r}
+# Plot propensity score overlap
+ggplot(
+  propensity_data,
+  aes(x = propensity, fill = exposure, color = exposure)
+) +
+  geom_density(alpha = 0.20) +
+  facet_wrap(~ ps_method, ncol = 1) +
+  scale_x_continuous(limits = c(0, 1)) +
+  labs(
+    x = "Estimated propensity score",
+    y = "Density",
+    fill = NULL,
+    color = NULL
+  ) +
+  theme_minimal()
+```
+
+## Ordinary AIPW Doubly Robust Estimation without Survey Weights
+
+### Diastolic Blood Pressure Outcome
+
+```{r}
+# Fit ordinary AIPW for diastolic blood pressure
+ordinary_dbp_results <- map_dfr(seq_along(ps_methods), function(j) {
+  ps_method <- ps_methods[j]
+
+  ate_estimate <- ordinary_aipw(
+    analysis_data,
+    "avg_diastolic_bp",
+    ps_method,
+    seed = 234 + j
+  )
+
+  boot_results <- bootstrap_aipw(
+    analysis_data,
+    "avg_diastolic_bp",
+    ps_method,
+    bsize = bsize,
+    seed = 789 + j
+  )
+
+  tibble(
+    outcome = "Diastolic BP",
+    estimator = "Ordinary AIPW",
+    propensity_model = ps_method,
+    estimate = ate_estimate,
+    standard_error = boot_results$se,
+    ci_lower = boot_results$lower,
+    ci_upper = boot_results$upper,
+    successful_bootstraps = boot_results$successful
+  )
+})
+
+ordinary_dbp_results
+```
+
+### Systolic Blood Pressure Outcome
+
+```{r}
+# Fit ordinary AIPW for systolic blood pressure
+ordinary_sbp_results <- map_dfr(seq_along(ps_methods), function(j) {
+  ps_method <- ps_methods[j]
+
+  ate_estimate <- ordinary_aipw(
+    analysis_data,
+    "avg_systolic_bp",
+    ps_method,
+    seed = 1234 + j
+  )
+
+  boot_results <- bootstrap_aipw(
+    analysis_data,
+    "avg_systolic_bp",
+    ps_method,
+    bsize = bsize,
+    seed = 1789 + j
+  )
+
+  tibble(
+    outcome = "Systolic BP",
+    estimator = "Ordinary AIPW",
+    propensity_model = ps_method,
+    estimate = ate_estimate,
+    standard_error = boot_results$se,
+    ci_lower = boot_results$lower,
+    ci_upper = boot_results$upper,
+    successful_bootstraps = boot_results$successful
+  )
+})
+
+ordinary_sbp_results
+```
+
+## Cross-Fitted Machine-Learning AIPW without Survey Weights
+
+### Diastolic Blood Pressure Outcome
+
+```{r}
+# Fit cross-fitted ML AIPW for diastolic blood pressure
+ml_dbp_results <- map_dfr(seq_along(ps_methods), function(j) {
+  ps_method <- ps_methods[j]
+
+  crossfit_aipw(
+    analysis_data,
+    "avg_diastolic_bp",
+    ps_method,
+    v = vfolds,
+    seed = 2234
+  ) %>%
+    rename(
+      standard_error = se,
+      ci_lower = lower,
+      ci_upper = upper
+    ) %>%
+    mutate(
+      outcome = "Diastolic BP",
+      estimator = "Cross-fitted ML AIPW",
+      propensity_model = ps_method,
+      successful_bootstraps = NA_integer_,
+      .before = 1
+    )
+})
+
+ml_dbp_results
+```
+
+### Systolic Blood Pressure Outcome
+
+```{r}
+# Fit cross-fitted ML AIPW for systolic blood pressure
+ml_sbp_results <- map_dfr(seq_along(ps_methods), function(j) {
+  ps_method <- ps_methods[j]
+
+  crossfit_aipw(
+    analysis_data,
+    "avg_systolic_bp",
+    ps_method,
+    v = vfolds,
+    seed = 3234
+  ) %>%
+    rename(
+      standard_error = se,
+      ci_lower = lower,
+      ci_upper = upper
+    ) %>%
+    mutate(
+      outcome = "Systolic BP",
+      estimator = "Cross-fitted ML AIPW",
+      propensity_model = ps_method,
+      successful_bootstraps = NA_integer_,
+      .before = 1
+    )
+})
+
+ml_sbp_results
+```
+
+## Compare AIPW Results
+
+```{r}
+# Combine all results
+all_results <- bind_rows(
+  ordinary_dbp_results,
+  ordinary_sbp_results,
+  ml_dbp_results,
+  ml_sbp_results
+) %>%
+  select(
+    outcome,
+    estimator,
+    propensity_model,
+    estimate,
+    standard_error,
+    ci_lower,
+    ci_upper,
+    successful_bootstraps
+  )
+
+# Display the final results table
+all_results %>%
+  mutate(
+    across(
+      c(estimate, standard_error, ci_lower, ci_upper),
+      ~ round(.x, 2)
+    )
+  ) %>%
+  kable(
+    caption = paste(
+      "Average treatment effects in mm Hg:",
+      "household smoking exposure minus no exposure"
+    )
+  )
+```
+
+```{r}
+# Plot estimates and 95% confidence intervals
+all_results %>%
+  mutate(
+    method = paste(estimator, propensity_model, sep = " - ")
+  ) %>%
+  ggplot(aes(x = estimate, y = method, color = estimator)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey50") +
+  geom_errorbar(
+    aes(xmin = ci_lower, xmax = ci_upper),
+    width = 0.15,
+    orientation = "y"
+  ) +
+  geom_point(size = 2.5) +
+  facet_wrap(~ outcome, scales = "free_x") +
+  labs(
+    x = "Average treatment effect in mm Hg",
+    y = NULL,
+    color = NULL
+  ) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Interpretation
+
+Positive estimates indicate higher mean blood pressure under household smoking exposure. Ordinary AIPW is doubly robust if either the propensity-score model or the parametric outcome model is correctly specified. Cross-fitted ML AIPW uses out-of-fold propensity scores and outcome predictions to reduce overfitting bias.
+
+These analyses assume no unmeasured confounding, consistency, positivity, and correctly measured exposure and outcomes. Because NHANES survey weights are not used, estimates apply to this complete-case analytic sample and are not nationally representative.
+
+## Session Information
+
+```{r}
+sessionInfo()
+```

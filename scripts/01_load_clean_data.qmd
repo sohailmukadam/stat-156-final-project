@@ -184,5 +184,5 @@ nhanesdat_clean <- nhanesdat_clean %>%
   select( -c(INDFMPIR, SMD460, BPXOSY1, BPXOSY2, BPXOSY3, BPXODI1, BPXODI2, BPXODI3)
   )
 saveRDS(nhanesdat_clean, "../data/nhanes_clean.rds")
-summary(nhanesdat_clean)
+head(nhanesdat_clean)
 ```
