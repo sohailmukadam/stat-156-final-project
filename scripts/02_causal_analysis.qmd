@@ -31,6 +31,68 @@ nhanesDesign <- svydesign(
 summary(nhanesDesign)
 ```
 
+## Inverse Probability of Treatment Weighting without Survey Weights
+
+```{r}
+library(dplyr)
+
+#--------------------------------------------------
+# Step 1. Estimate Propensity Scores and Calculate IPTW
+#--------------------------------------------------
+
+# Estimate the probability of household smoking exposure
+mod_pred_A <- glm(
+  formula = factor(smk_cat) ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+    factor(RIDRETH1) + factor(poverty_cat),
+  family = quasibinomial(),
+  data = nhanesdat_clean
+)
+
+# Add propensity scores and calculate inverse probability weights
+new_data_ipw <- nhanesdat_clean %>%
+  mutate(
+    propensity = predict(
+      mod_pred_A,
+      newdata = nhanesdat_clean,
+      type = "response"
+    ),
+    iptw = (smk_cat / propensity) +
+      ((1 - smk_cat) / (1 - propensity))
+  )
+
+#--------------------------------------------------
+# Step 2. Diastolic Blood Pressure Outcome
+#--------------------------------------------------
+
+# Fit the IPTW-weighted model for diastolic blood pressure
+mod_iptw_dbp <- glm(
+  formula = avg_diastolic_bp ~ factor(smk_cat),
+  family = gaussian(),
+  data = new_data_ipw,
+  weights = iptw
+)
+
+# Display the model summary and 95% confidence intervals
+(summary_model_dbp_iptw <- summary(mod_iptw_dbp))
+(confint_model_dbp_iptw <- confint(mod_iptw_dbp))
+
+#--------------------------------------------------
+# Step 3. Systolic Blood Pressure Outcome
+#--------------------------------------------------
+
+# Fit the IPTW-weighted model for systolic blood pressure
+mod_iptw_sbp <- glm(
+  formula = avg_systolic_bp ~ factor(smk_cat),
+  family = gaussian(),
+  data = new_data_ipw,
+  weights = iptw
+)
+
+# Display the model summary and 95% confidence intervals
+(summary_model_sbp_iptw <- summary(mod_iptw_sbp))
+(confint_model_sbp_iptw <- confint(mod_iptw_sbp))
+```
+
 ## Inverse Probability of Treatment Weighting with Survey Weights
 
 ### Estimate Propensity Scores and Calculate IPTW
