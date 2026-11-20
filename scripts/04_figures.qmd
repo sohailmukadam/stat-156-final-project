@@ -1,0 +1,580 @@
+---
+title: "04_figures"
+format: html
+editor: visual
+---
+
+Figures for the Data (Section 3) and Replication (Section 4) parts of the report. Every figure is saved to `../report/figures/` so the report can embed it. The script is self-contained: it reloads the raw files (for the sample-flow and exclusion figures) and the cleaned data, and re-estimates everything it plots.
+
+## Packages, palette, and theme
+
+```{r}
+library(haven)      # Read NHANES .xpt files
+library(dplyr)      # Data manipulation
+library(tidyr)      # Reshaping
+library(survey)     # Survey-weighted estimation
+library(ggplot2)    # Plotting
+library(patchwork)  # Combine panels
+library(scales)     # Axis labels
+library(ranger)     # Random forest (robustness check)
+library(tmle)       # TMLE
+
+fig_dir <- "../report/figures"
+dir.create(fig_dir, showWarnings = FALSE, recursive = TRUE)
+
+# Fixed colour roles (validated categorical palette, slots 1-3)
+col_unexp  <- "#2a78d6"  # unexposed / unweighted
+col_exp    <- "#eb6834"  # exposed / survey-weighted
+col_third  <- "#1baf7a"  # third series when needed
+col_muted  <- "#8a8984"  # reference lines, neutral marks
+col_ink    <- "#0b0b0b"
+col_ink2   <- "#52514e"
+
+exp_cols <- c("Unexposed" = col_unexp, "Exposed to household SHS" = col_exp)
+wt_cols  <- c("Unweighted (sample)" = col_unexp, "Survey-weighted (population)" = col_exp)
+
+theme_report <- function() {
+  theme_minimal(base_size = 11) +
+    theme(
+      panel.grid.minor = element_blank(),
+      panel.grid.major = element_line(colour = "#e6e5e1", linewidth = 0.3),
+      axis.text = element_text(colour = col_ink2),
+      axis.title = element_text(colour = col_ink2),
+      plot.title = element_text(colour = col_ink, face = "bold", size = 12),
+      plot.subtitle = element_text(colour = col_ink2),
+      plot.caption = element_text(colour = col_ink2, hjust = 0),
+      strip.text = element_text(colour = col_ink, face = "bold"),
+      legend.position = "bottom",
+      legend.title = element_blank()
+    )
+}
+
+save_fig <- function(p, name, w = 8, h = 5) {
+  ggsave(file.path(fig_dir, name), p, width = w, height = h, dpi = 300, bg = "white")
+  p
+}
+```
+
+## Load data and define labels
+
+```{r}
+d <- readRDS("../data/nhanes_clean.rds") %>%
+  mutate(
+    exposure = factor(smk_cat, c(0, 1), c("Unexposed", "Exposed to household SHS")),
+    sex = factor(RIAGENDR, c(1, 2), c("Male", "Female")),
+    race = factor(RIDRETH1, 1:5, c("Mexican American", "Other Hispanic",
+                                   "Non-Hispanic White", "Non-Hispanic Black",
+                                   "Other / multiracial")),
+    poverty = factor(poverty_cat, 1:4, c("Below poverty (PIR < 1.3)",
+                                         "Near poverty (1.3-3.5)",
+                                         "Above poverty (PIR > 3.5)",
+                                         "Unknown"))
+  )
+
+des <- svydesign(id = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~WTMECPRP,
+                 nest = TRUE, data = d)
+
+# Raw eligible sample (for exclusion comparisons)
+dem <- read_xpt("../data/P_DEMO.xpt")
+bp  <- read_xpt("../data/P_BPXO.xpt")
+smk <- read_xpt("../data/P_SMQFAM.xpt")
+eligible <- dem %>%
+  filter(WTMECPRP > 0, RIDAGEYR >= 8, RIDAGEYR < 12) %>%
+  left_join(bp, by = "SEQN") %>%
+  left_join(smk, by = "SEQN") %>%
+  mutate(
+    sbp = rowMeans(across(c(BPXOSY1, BPXOSY2, BPXOSY3)), na.rm = TRUE),
+    dbp = rowMeans(across(c(BPXODI1, BPXODI2, BPXODI3)), na.rm = TRUE),
+    included = !is.na(sbp) & !is.na(dbp) & SMD460 %in% 0:2
+  )
+```
+
+# Section 3 figures (Data)
+
+## Figure 3.1: Sample flow
+
+```{r}
+flow <- tibble(
+  step = c("NHANES 2017-Mar 2020 participants",
+           "Examined in the MEC (WTMECPRP > 0)",
+           "Aged 8-11 years",
+           "With >= 1 valid BP reading",
+           "With household smoking status (analytic sample)"),
+  n = c(nrow(dem), sum(dem$WTMECPRP > 0), nrow(eligible),
+        sum(!is.na(eligible$sbp) & !is.na(eligible$dbp)), sum(eligible$included)),
+  y = 5:1
+) %>%
+  mutate(label = paste0(step, "\nn = ", comma(n)),
+         dropped = lag(n) - n)
+
+p_flow <- ggplot(flow) +
+  geom_segment(data = flow[-5, ], aes(x = 0, xend = 0, y = y - 0.3, yend = y - 0.7),
+               arrow = arrow(length = unit(2, "mm")), colour = col_muted) +
+  geom_label(aes(x = 0, y = y, label = label), size = 3.4, label.size = 0.3,
+             label.padding = unit(2.5, "mm"), fill = "white", colour = col_ink) +
+  geom_text(data = filter(flow, !is.na(dropped)),
+            aes(x = 0.55, y = y + 0.5, label = paste0("excluded: ", comma(dropped))),
+            size = 3, colour = col_ink2, hjust = 0) +
+  xlim(-1.3, 1.3) + ylim(0.5, 5.5) +
+  labs(title = "Analytic sample construction") +
+  theme_void() +
+  theme(plot.title = element_text(face = "bold", colour = col_ink))
+save_fig(p_flow, "fig3_1_sample_flow.png", w = 7, h = 6)
+```
+
+## Figure 3.2: Outcome distributions by exposure (survey-weighted)
+
+```{r}
+bp_long <- d %>%
+  select(exposure, WTMECPRP, `Systolic BP` = avg_systolic_bp,
+         `Diastolic BP` = avg_diastolic_bp) %>%
+  pivot_longer(c(`Systolic BP`, `Diastolic BP`), names_to = "outcome", values_to = "bp") %>%
+  group_by(outcome, exposure) %>%
+  mutate(w = WTMECPRP / sum(WTMECPRP)) %>%
+  ungroup()
+
+bp_means <- bind_rows(
+  svyby(~avg_systolic_bp, ~exposure, des, svymean) %>%
+    transmute(exposure, outcome = "Systolic BP", mean = avg_systolic_bp),
+  svyby(~avg_diastolic_bp, ~exposure, des, svymean) %>%
+    transmute(exposure, outcome = "Diastolic BP", mean = avg_diastolic_bp)
+)
+
+p_bp <- ggplot(bp_long, aes(bp, colour = exposure, fill = exposure)) +
+  geom_density(aes(weight = w), alpha = 0.12, linewidth = 0.7, adjust = 1.2) +
+  geom_vline(data = bp_means, aes(xintercept = mean, colour = exposure),
+             linetype = 2, linewidth = 0.5, show.legend = FALSE) +
+  facet_wrap(~ outcome, scales = "free_x") +
+  scale_colour_manual(values = exp_cols) +
+  scale_fill_manual(values = exp_cols) +
+  labs(x = "Average blood pressure (mm Hg)", y = "Weighted density",
+       title = "Blood pressure distributions are nearly identical by exposure",
+       subtitle = "Survey-weighted densities; dashed lines are survey-weighted means",
+       caption = "NHANES 2017-March 2020, children aged 8-11, n = 1,009.") +
+  theme_report()
+save_fig(p_bp, "fig3_2_bp_distributions.png", w = 9, h = 4.5)
+```
+
+## Figure 3.4: Sample vs. population composition
+
+```{r}
+comp_var <- function(var, label) {
+  f <- as.formula(paste0("~", var))
+  unw <- prop.table(table(d[[var]]))
+  wtd <- coef(svymean(f, des))
+  tibble(variable = label, level = names(unw),
+         `Unweighted (sample)` = as.numeric(unw),
+         `Survey-weighted (population)` = as.numeric(wtd))
+}
+comp <- bind_rows(
+  comp_var("exposure", "Exposure"),
+  comp_var("sex", "Sex"),
+  comp_var("race", "Race / ethnicity"),
+  comp_var("poverty", "Poverty status")
+) %>%
+  pivot_longer(-c(variable, level), names_to = "weighting", values_to = "pct") %>%
+  mutate(level = factor(level, rev(unique(level))),
+         weighting = factor(weighting, names(wt_cols)),
+         variable = factor(variable, c("Exposure", "Sex", "Race / ethnicity", "Poverty status")))
+
+p_comp <- ggplot(comp, aes(pct, level)) +
+  geom_line(aes(group = level), colour = "#d4d3cf", linewidth = 1.2) +
+  geom_point(aes(colour = weighting), size = 3) +
+  facet_grid(variable ~ ., scales = "free_y", space = "free_y") +
+  scale_x_continuous(labels = percent_format(accuracy = 1), limits = c(0, 0.8)) +
+  scale_colour_manual(values = wt_cols) +
+  labs(x = NULL, y = NULL,
+       title = "Survey weights reshape the sample toward the U.S. population",
+       subtitle = "Share of children in each category, unweighted vs. NHANES MEC-weighted") +
+  theme_report() +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0))
+save_fig(p_comp, "fig3_4_sample_vs_population.png", w = 9, h = 6.5)
+```
+
+## Figure 3.6: Exposure prevalence by confounder (survey-weighted)
+
+```{r}
+prev_by <- function(var, label) {
+  out <- svyby(~smk_cat, as.formula(paste0("~", var)), des, svymean)
+  tibble(variable = label, level = as.character(out[[var]]),
+         est = out$smk_cat, se = out$se) %>%
+    mutate(lo = pmax(est - 1.96 * se, 0), hi = est + 1.96 * se)
+}
+prev <- bind_rows(prev_by("poverty", "Poverty status"),
+                  prev_by("race", "Race / ethnicity"),
+                  prev_by("sex", "Sex")) %>%
+  mutate(level = factor(level, rev(unique(level))),
+         variable = factor(variable, c("Poverty status", "Race / ethnicity", "Sex")))
+overall <- coef(svymean(~smk_cat, des))[1]
+
+p_prev <- ggplot(prev, aes(est, level)) +
+  geom_vline(xintercept = overall, linetype = 2, colour = col_muted) +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, colour = col_exp, linewidth = 0.6) +
+  geom_point(colour = col_exp, size = 3) +
+  facet_grid(variable ~ ., scales = "free_y", space = "free_y") +
+  scale_x_continuous(labels = percent_format(accuracy = 1)) +
+  labs(x = "Share living with a household smoker (95% CI)", y = NULL,
+       title = "Household SHS exposure falls steeply with family income",
+       subtitle = sprintf("Survey-weighted prevalence; dashed line = overall (%.1f%%)", 100 * overall)) +
+  theme_report() +
+  theme(strip.text.y = element_text(angle = 0, hjust = 0))
+save_fig(p_prev, "fig3_6_exposure_by_confounder.png", w = 9, h = 5.5)
+```
+
+## Figure 3.3: Blood pressure by age and exposure
+
+```{r}
+bp_age <- bind_rows(
+  svyby(~avg_systolic_bp, ~RIDAGEYR + exposure, des, svymean) %>%
+    transmute(age = RIDAGEYR, exposure, outcome = "Systolic BP",
+              est = avg_systolic_bp, se),
+  svyby(~avg_diastolic_bp, ~RIDAGEYR + exposure, des, svymean) %>%
+    transmute(age = RIDAGEYR, exposure, outcome = "Diastolic BP",
+              est = avg_diastolic_bp, se)
+)
+
+p_age <- ggplot(bp_age, aes(age, est, colour = exposure)) +
+  geom_line(linewidth = 0.7, position = position_dodge(0.25)) +
+  geom_pointrange(aes(ymin = est - 1.96 * se, ymax = est + 1.96 * se),
+                  size = 0.35, position = position_dodge(0.25)) +
+  facet_wrap(~ outcome, scales = "free_y") +
+  scale_colour_manual(values = exp_cols) +
+  labs(x = "Age (years)", y = "Survey-weighted mean BP (mm Hg, 95% CI)",
+       title = "Blood pressure rises with age; exposure gaps are small and inconsistent") +
+  theme_report()
+save_fig(p_age, "fig3_3_bp_by_age.png", w = 9, h = 4.5)
+```
+
+## Figure 3.5: Survey weights and who was excluded
+
+```{r}
+p_w <- ggplot(d, aes(WTMECPRP, race)) +
+  geom_boxplot(colour = col_unexp, fill = "#e8f0fb", outlier.size = 0.8, width = 0.55) +
+  scale_x_log10(labels = comma) +
+  labs(x = "MEC exam weight (log scale)", y = NULL,
+       title = "A. Survey weights by race / ethnicity",
+       subtitle = "Oversampled groups carry smaller weights") +
+  theme_report()
+
+excl <- eligible %>%
+  mutate(group = ifelse(included, "Analytic sample (n = 1,009)", "Excluded (n = 238)")) %>%
+  group_by(group) %>%
+  summarise(`Female` = mean(RIAGENDR == 2),
+            `Non-Hispanic Black` = mean(RIDRETH1 == 4),
+            `Below poverty` = mean(INDFMPIR < 1.3, na.rm = TRUE),
+            `Poverty ratio missing` = mean(is.na(INDFMPIR)),
+            `Household smoker*` = NA_real_,
+            .groups = "drop") %>%
+  pivot_longer(-group, names_to = "characteristic", values_to = "pct")
+# exposure share among those with a known smoking status
+excl$pct[excl$characteristic == "Household smoker*"] <- eligible %>%
+  filter(SMD460 %in% 0:2) %>%
+  group_by(included) %>%
+  summarise(p = mean(SMD460 > 0)) %>%
+  arrange(desc(included)) %>% pull(p)
+
+p_excl <- ggplot(excl, aes(pct, characteristic, colour = group)) +
+  geom_line(aes(group = characteristic), colour = "#d4d3cf", linewidth = 1.2) +
+  geom_point(size = 3) +
+  scale_colour_manual(values = c("Analytic sample (n = 1,009)" = col_unexp,
+                                 "Excluded (n = 238)" = col_exp)) +
+  scale_x_continuous(labels = percent_format(accuracy = 1)) +
+  labs(x = "Share (unweighted)", y = NULL,
+       title = "B. Included vs. excluded children",
+       caption = "*Among children with known smoking status.") +
+  theme_report()
+save_fig(p_w / p_excl, "fig3_5_weights_and_exclusions.png", w = 8.5, h = 8)
+```
+
+# Section 4 figures (Replication)
+
+## Figure 4.1: DAG
+
+```{r}
+nodes <- tibble(
+  name = c("L", "A", "Y", "M"),
+  label = c("Confounders L\nage, sex,\nrace/ethnicity, poverty",
+            "A: household\nSHS exposure", "Y: blood pressure\n(SBP, DBP)",
+            "Obesity / BMI\n(mediator, not adjusted)"),
+  x = c(0, -1.4, 1.4, 0), y = c(1.1, 0, 0, -0.9),
+  fill = c("#e8f0fb", "#fde8de", "#e3f5ee", "#f1f0ed")
+)
+edges <- tibble(from = c("L", "L", "A", "A", "M"), to = c("A", "Y", "Y", "M", "Y"),
+                lty = c("solid", "solid", "solid", "dashed", "dashed"))
+edges <- edges %>%
+  left_join(select(nodes, name, x, y), by = c("from" = "name")) %>%
+  left_join(select(nodes, name, xend = x, yend = y), by = c("to" = "name")) %>%
+  mutate(f0 = ifelse(from == "L", 0.36, 0.30), f1 = ifelse(to == "Y" & from == "A", 0.70, 0.78),
+         sx = x + f0 * (xend - x), sy = y + f0 * (yend - y),
+         ex = x + f1 * (xend - x), ey = y + f1 * (yend - y))
+
+p_dag <- ggplot() +
+  geom_segment(data = edges, aes(sx, sy, xend = ex, yend = ey, linetype = lty),
+               arrow = arrow(length = unit(2.5, "mm"), type = "closed"),
+               colour = col_ink2, linewidth = 0.6) +
+  geom_label(data = nodes, aes(x, y, label = label, fill = fill), size = 3.4,
+             label.padding = unit(2.5, "mm"), colour = col_ink) +
+  scale_fill_identity() +
+  scale_linetype_identity() +
+  coord_cartesian(xlim = c(-2.1, 2.1), ylim = c(-1.3, 1.5)) +
+  labs(title = "Assumed causal structure (after Burgos-Ochoa & Clouth, Figure 1)",
+       caption = "Adjusting for L blocks every back-door path A <- L -> Y. The dashed mediator path is part of the total effect, so obesity is not adjusted for.") +
+  theme_void() +
+  theme(plot.title = element_text(face = "bold", colour = col_ink),
+        plot.caption = element_text(colour = col_ink2, hjust = 0))
+save_fig(p_dag, "fig4_1_dag.png", w = 8, h = 5)
+```
+
+## Propensity scores and weights (used by several figures)
+
+```{r}
+ps_formula <- factor(smk_cat) ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+  factor(RIDRETH1) + factor(poverty_cat)
+
+ps_unw <- glm(ps_formula, family = quasibinomial(), data = d)
+ps_svy <- svyglm(ps_formula, family = quasibinomial(), design = des)
+
+d <- d %>%
+  mutate(
+    ps = fitted(ps_unw),
+    ps_s = as.numeric(predict(ps_svy, newdata = d, type = "response")),
+    iptw = ifelse(smk_cat == 1, 1 / ps, 1 / (1 - ps)),
+    iptw_s = ifelse(smk_cat == 1, 1 / ps_s, 1 / (1 - ps_s)),
+    w_comb = WTMECPRP * iptw_s
+  )
+```
+
+## Figure 4.5: Propensity-score overlap and weight distribution
+
+```{r}
+p_ps <- ggplot(d, aes(ps, colour = exposure, fill = exposure)) +
+  geom_histogram(aes(y = after_stat(density)), binwidth = 0.025, alpha = 0.35,
+                 position = "identity", boundary = 0) +
+  scale_colour_manual(values = exp_cols) +
+  scale_fill_manual(values = exp_cols) +
+  scale_x_continuous(limits = c(0, 0.75)) +
+  labs(x = "Estimated propensity score P(A = 1 | L)", y = "Density",
+       title = "A. Propensity scores overlap across the full range",
+       subtitle = sprintf("Range: exposed %.2f-%.2f, unexposed %.2f-%.2f; no scores near 0 or 1",
+                          min(d$ps[d$smk_cat == 1]), max(d$ps[d$smk_cat == 1]),
+                          min(d$ps[d$smk_cat == 0]), max(d$ps[d$smk_cat == 0]))) +
+  theme_report()
+
+ess <- function(w) sum(w)^2 / sum(w^2)
+wts <- bind_rows(
+  tibble(type = "Survey weight only", w = d$WTMECPRP / mean(d$WTMECPRP)),
+  tibble(type = "IPTW only", w = d$iptw / mean(d$iptw)),
+  tibble(type = "Survey x IPTW", w = d$w_comb / mean(d$w_comb))
+) %>%
+  mutate(type = factor(type, c("Survey weight only", "IPTW only", "Survey x IPTW")))
+ess_lab <- wts %>% group_by(type) %>%
+  summarise(lab = sprintf("ESS = %.0f   max/mean = %.1f", ess(w), max(w)), .groups = "drop")
+
+p_wts <- ggplot(wts, aes(w, type)) +
+  geom_boxplot(colour = col_unexp, fill = "#e8f0fb", outlier.size = 0.8, width = 0.5) +
+  geom_text(data = ess_lab, aes(x = 30, y = type, label = lab), hjust = 1,
+            nudge_y = 0.38, size = 3, colour = col_ink2) +
+  scale_x_log10() +
+  labs(x = "Weight / mean weight (log scale)", y = NULL,
+       title = "B. Multiplying survey and IPTW weights inflates their spread",
+       subtitle = "ESS = Kish effective sample size (n = 1,009)") +
+  theme_report()
+save_fig(p_ps / p_wts, "fig4_5_overlap_and_weights.png", w = 8.5, h = 8)
+```
+
+## Figure 4.4: Covariate balance (Love plot)
+
+```{r}
+X <- model.matrix(~ sex + RIDAGEYR + race + poverty, d)[, -1]
+colnames(X) <- sub("^(sex|race|poverty)", "", colnames(X))
+colnames(X)[colnames(X) == "RIDAGEYR"] <- "Age (years)"
+
+smd <- function(w) {
+  a <- d$smk_cat == 1
+  apply(X, 2, function(x) {
+    (weighted.mean(x[a], w[a]) - weighted.mean(x[!a], w[!a])) /
+      sqrt((var(x[a]) + var(x[!a])) / 2)
+  })
+}
+bal <- tibble(
+  covariate = colnames(X),
+  `Unadjusted` = smd(rep(1, nrow(d))),
+  `Survey weight only` = smd(d$WTMECPRP),
+  `IPTW` = smd(d$iptw),
+  `Survey x IPTW` = smd(d$w_comb)
+) %>%
+  pivot_longer(-covariate, names_to = "weighting", values_to = "smd") %>%
+  mutate(weighting = factor(weighting, c("Unadjusted", "Survey weight only", "IPTW", "Survey x IPTW")),
+         covariate = factor(covariate, rev(colnames(X))))
+
+p_love <- ggplot(bal, aes(smd, covariate, colour = weighting, shape = weighting)) +
+  annotate("rect", xmin = -0.1, xmax = 0.1, ymin = -Inf, ymax = Inf,
+           fill = "#f1f0ed") +
+  geom_vline(xintercept = 0, colour = col_muted) +
+  geom_point(size = 2.8) +
+  scale_colour_manual(values = c("Unadjusted" = col_muted, "Survey weight only" = "#eda100",
+                                 "IPTW" = col_unexp, "Survey x IPTW" = col_exp)) +
+  scale_shape_manual(values = c(1, 2, 16, 17)) +
+  labs(x = "Standardized mean difference (exposed - unexposed)", y = NULL,
+       title = "Weighting removes the large income imbalance",
+       subtitle = "Shaded band = |SMD| < 0.1. Reference: male, Mexican American, below poverty") +
+  theme_report()
+save_fig(p_love, "fig4_4_love_plot.png", w = 8.5, h = 5.5)
+```
+
+## Estimation (all estimators in the paper, plus robustness checks)
+
+```{r}
+set.seed(789)
+B <- 1000
+covs <- "factor(RIAGENDR) + factor(RIDAGEYR) + factor(RIDRETH1) + factor(poverty_cat)"
+outcomes <- c("Diastolic BP" = "avg_diastolic_bp", "Systolic BP" = "avg_systolic_bp")
+
+ci_row <- function(est, lo, hi, estimator, weights) {
+  tibble(estimator, weights, est, lo, hi)
+}
+coef_ci <- function(m) {
+  ci <- confint(m)["factor(smk_cat)1", ]
+  c(coef(m)["factor(smk_cat)1"], ci)
+}
+
+# G-computation with optional survey weights (linear outcome model, standardized)
+gcomp <- function(dd, y, w = NULL) {
+  dd$.w <- if (is.null(w)) 1 else w
+  m <- lm(as.formula(paste(y, "~ factor(smk_cat) +", covs)), data = dd, weights = .w)
+  weighted.mean(predict(m, transform(dd, smk_cat = 1)) -
+                  predict(m, transform(dd, smk_cat = 0)), dd$.w)
+}
+# AIPW with optional survey weights (logistic PS, linear outcome)
+aipw <- function(dd, y, w = NULL) {
+  dd$.w <- if (is.null(w)) 1 else w / mean(w)
+  p <- suppressWarnings(fitted(glm(ps_formula, family = binomial, data = dd, weights = .w)))
+  m <- lm(as.formula(paste(y, "~ factor(smk_cat) +", covs)), data = dd, weights = .w)
+  m1 <- predict(m, transform(dd, smk_cat = 1)); m0 <- predict(m, transform(dd, smk_cat = 0))
+  a <- dd$smk_cat; Y <- dd[[y]]
+  weighted.mean(m1 - m0 + a * (Y - m1) / p - (1 - a) * (Y - m0) / (1 - p), dd$.w)
+}
+
+W_tmle <- as.data.frame(model.matrix(as.formula(paste("~", covs)), d)[, -1])
+des_iptw  <- svydesign(id = ~1, weights = ~iptw, data = d)
+des_ciptw <- svydesign(id = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~w_comb, nest = TRUE, data = d)
+q <- quantile(d$iptw_s, c(0.01, 0.99))
+d$w_trim <- d$WTMECPRP * pmin(pmax(d$iptw_s, q[1]), q[2])
+des_trim <- svydesign(id = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~w_trim, nest = TRUE, data = d)
+
+main <- list(); robust <- list()
+for (lab in names(outcomes)) {
+  y <- outcomes[[lab]]
+  f0 <- as.formula(paste(y, "~ factor(smk_cat)"))
+  f1 <- as.formula(paste(y, "~ factor(smk_cat) +", covs))
+
+  r <- rbind(
+    c(coef_ci(glm(f0, data = d)), "Regression: unadjusted", "No"),
+    c(coef_ci(svyglm(f0, design = des)), "Regression: unadjusted", "Yes"),
+    c(coef_ci(glm(f1, data = d)), "Regression: confounder-adjusted", "No"),
+    c(coef_ci(svyglm(f1, design = des)), "Regression: confounder-adjusted", "Yes"),
+    c(coef_ci(svyglm(f0, design = des_iptw)), "IPTW", "No"),
+    c(coef_ci(svyglm(f0, design = des_ciptw)), "IPTW", "Yes")
+  )
+
+  # G-computation, nonparametric bootstrap percentile CIs
+  boot <- replicate(B, {
+    b <- d[sample(nrow(d), replace = TRUE), ]
+    c(gcomp(b, y), gcomp(b, y, b$WTMECPRP), aipw(b, y), aipw(b, y, b$WTMECPRP))
+  })
+  pq <- function(i) quantile(boot[i, ], c(0.025, 0.975))
+  r <- rbind(r,
+    c(gcomp(d, y), pq(1), "G-computation", "No"),
+    c(gcomp(d, y, d$WTMECPRP), pq(2), "G-computation", "Yes"))
+
+  # TMLE (logistic PS, linear outcome; survey weights via obsWeights)
+  t0 <- tmle(Y = d[[y]], A = d$smk_cat, W = W_tmle,
+             Q.SL.library = "SL.glm", g.SL.library = "SL.glm")$estimates$ATE
+  t1 <- tmle(Y = d[[y]], A = d$smk_cat, W = W_tmle,
+             Q.SL.library = "SL.glm", g.SL.library = "SL.glm",
+             obsWeights = d$WTMECPRP / mean(d$WTMECPRP))$estimates$ATE
+  r <- rbind(r,
+    c(t0$psi, t0$CI, "TMLE", "No"),
+    c(t1$psi, t1$CI, "TMLE", "Yes"))
+  main[[lab]] <- as_tibble(r, .name_repair = ~ c("est", "lo", "hi", "estimator", "weights")) %>%
+    mutate(across(c(est, lo, hi), as.numeric), outcome = lab)
+
+  # Robustness checks (all population-level unless noted)
+  Xo <- data.frame(smk_cat = d$smk_cat, W_tmle); names(Xo) <- make.names(names(Xo))
+  rf <- ranger(x = Xo, y = d[[y]], num.trees = 1000, min.node.size = 5, seed = 234)
+  m1 <- predict(rf, data = transform(Xo, smk_cat = 1))$predictions
+  m0 <- predict(rf, data = transform(Xo, smk_cat = 0))$predictions
+  a <- d$smk_cat; Y <- d[[y]]; p <- d$ps_s; w <- d$WTMECPRP
+  rf_aipw <- weighted.mean(m1 - m0 + a * (Y - m1) / p - (1 - a) * (Y - m0) / (1 - p), w)
+
+  mi <- svyglm(as.formula(paste(y, "~ factor(smk_cat) * factor(poverty_cat) +",
+                                "factor(RIAGENDR) + factor(RIDAGEYR) + factor(RIDRETH1)")),
+               design = des)
+  int_pate <- weighted.mean(predict(mi, transform(d, smk_cat = 1), type = "response") -
+                              predict(mi, transform(d, smk_cat = 0), type = "response"), w)
+
+  robust[[lab]] <- tibble(
+    check = c("Main: g-computation (survey)", "AIPW (survey), linear outcome",
+              "AIPW (survey), random-forest outcome", "IPTW (survey), weights trimmed 1%/99%",
+              "G-computation (survey), SHS x poverty interaction"),
+    est = c(gcomp(d, y, d$WTMECPRP), aipw(d, y, d$WTMECPRP), rf_aipw,
+            coef_ci(svyglm(f0, design = des_trim))[1], int_pate),
+    lo = c(pq(2)[1], pq(4)[1], NA, coef_ci(svyglm(f0, design = des_trim))[2], NA),
+    hi = c(pq(2)[2], pq(4)[2], NA, coef_ci(svyglm(f0, design = des_trim))[3], NA),
+    outcome = lab
+  )
+}
+main <- bind_rows(main)
+robust <- bind_rows(robust)
+saveRDS(list(main = main, robust = robust), "../report/figures/estimates.rds")
+knitr::kable(main, digits = 2)
+knitr::kable(robust, digits = 2)
+```
+
+## Figure 4.2: Main results forest plot (replicates the paper's Figure 2)
+
+```{r}
+main_plot <- main %>%
+  mutate(
+    estimator = factor(estimator, rev(c("Regression: unadjusted", "Regression: confounder-adjusted",
+                                        "IPTW", "G-computation", "TMLE"))),
+    weights = factor(weights, c("No", "Yes"),
+                     c("Without survey weights (SATE)", "With survey weights (PATE)"))
+  )
+
+p_forest <- ggplot(main_plot, aes(est, estimator, colour = weights)) +
+  geom_vline(xintercept = 0, linetype = 2, colour = col_muted) +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, linewidth = 0.7,
+                 position = position_dodge(0.55)) +
+  geom_point(size = 2.8, position = position_dodge(0.55)) +
+  facet_wrap(~ outcome) +
+  scale_colour_manual(values = c("Without survey weights (SATE)" = col_unexp,
+                                 "With survey weights (PATE)" = col_exp)) +
+  guides(colour = guide_legend(reverse = TRUE)) +
+  labs(x = "Effect of household SHS on BP (mm Hg, exposed - unexposed), 95% CI", y = NULL,
+       title = "All estimators: small effects, every interval covers zero",
+       subtitle = "Survey weights shift estimates and widen intervals; IPTW is the least precise",
+       caption = "Regression/IPTW: design-based (sandwich) CIs. G-computation: 1,000-draw bootstrap percentile CIs. TMLE: influence-curve CIs.") +
+  theme_report()
+save_fig(p_forest, "fig4_2_main_forest.png", w = 10, h = 5.5)
+```
+
+## Figure 4.3: Robustness checks
+
+```{r}
+p_rob <- robust %>%
+  mutate(check = factor(check, rev(unique(check))),
+         main = check == "Main: g-computation (survey)") %>%
+  ggplot(aes(est, check)) +
+  geom_vline(xintercept = 0, linetype = 2, colour = col_muted) +
+  geom_errorbarh(aes(xmin = lo, xmax = hi), height = 0, colour = col_exp, linewidth = 0.7,
+                 na.rm = TRUE) +
+  geom_point(aes(shape = main), colour = col_exp, size = 3) +
+  scale_shape_manual(values = c(`TRUE` = 15, `FALSE` = 16), guide = "none") +
+  facet_wrap(~ outcome) +
+  labs(x = "Population average treatment effect (mm Hg), 95% CI where available", y = NULL,
+       title = "Robustness checks agree with the main estimate",
+       caption = "Points without intervals: no bootstrap run for that check (random forest, interaction model).") +
+  theme_report()
+save_fig(p_rob, "fig4_3_robustness.png", w = 10, h = 4.5)
+```
