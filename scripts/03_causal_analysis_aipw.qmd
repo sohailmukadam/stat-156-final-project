@@ -16,6 +16,7 @@ library(xgboost)
 library(tidyr)
 library(ggplot2)
 library(knitr)
+library(survey)
 
 nhanesdat_clean <- readRDS("../data/nhanes_clean.rds")
 set.seed(234)
@@ -124,6 +125,168 @@ ggplot(propensity_plot_data, aes(propensity, fill = exposure, color = exposure))
   theme(legend.position = "bottom")
 ```
 
+## IPTW Baselines and Weight Trimming
+
+These baselines use only the IPTW section of the supplied Burgos-Ochoa and Clouth reference code. The unweighted logistic baseline uses `glm(..., weights = iptw)`. The survey baseline fits the same logistic propensity specification with `svyglm`, then fits each outcome using a new design with weights `WTMECPRP * iptw`, NHANES strata, and nested PSUs, exactly as in that reference. Random-forest and boosting IPTW baselines additionally let us compare propensity models while holding the estimator fixed.
+
+The reference IPTW code does **not** trim weights. As a separate sensitivity analysis, cap IPTW at its pooled sample 99th percentile (`trim_quantile` below). This is upper-tail winsorization: keep all children and leave propensity scores and MEC weights unchanged. Compute the cap separately for each propensity model, before multiplying by survey weights. The original AIPW/MLAIPW estimates remain untrimmed.
+
+```{r}
+trim_quantile <- 0.99
+
+nhanesDesign <- svydesign(
+  id = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~WTMECPRP,
+  nest = TRUE, data = nhanesdat_clean
+)
+mod_svy_pred_A <- svyglm(
+  formula = factor(smk_cat) ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+    factor(RIDRETH1) + factor(poverty_cat),
+  family = quasibinomial(), design = nhanesDesign
+)
+propensity_survey <- as.numeric(predict(
+  mod_svy_pred_A, newdata = nhanesdat_clean, type = "response"
+))
+
+iptw_weights <- function(a, p, trimmed = FALSE) {
+  if (any(!is.finite(p) | p <= 0 | p >= 1)) {
+    stop("IPTW requires finite propensity scores strictly between 0 and 1.")
+  }
+  w <- a / p + (1 - a) / (1 - p)
+  if (trimmed) w <- pmin(w, quantile(w, trim_quantile, names = FALSE))
+  w
+}
+
+baseline_propensity <- c(
+  setNames(as.list(propensity_scores),
+           c("Logistic regression", "Random forest", "Gradient boosting")),
+  list("Survey-weighted logistic" = propensity_survey)
+)
+iptw_specs <- expand_grid(
+  propensity_model = names(baseline_propensity),
+  trimming = c("None", "99th-percentile cap")
+) %>%
+  mutate(
+    survey_weighted = propensity_model == "Survey-weighted logistic",
+    target = if_else(survey_weighted, "Survey population", "Analytic sample")
+  )
+
+# Retain the fitted models and analysis weights for inspection.
+iptw_fits <- vector("list", nrow(iptw_specs))
+iptw_analysis_weights <- vector("list", nrow(iptw_specs))
+iptw_results <- bind_rows(lapply(seq_len(nrow(iptw_specs)), function(i) {
+  spec <- iptw_specs[i, ]
+  d <- nhanesdat_clean
+  d$iptw <- iptw_weights(
+    d$smk_cat, baseline_propensity[[spec$propensity_model]],
+    trimmed = spec$trimming != "None"
+  )
+  iptw_analysis_weights[[i]] <<- d$iptw *
+    if (spec$survey_weighted) d$WTMECPRP else 1
+  if (spec$survey_weighted) {
+    design_iptw <- svydesign(
+      id = ~SDMVPSU, strata = ~SDMVSTRA,
+      weights = ~WTMECPRP * iptw, nest = TRUE, data = d
+    )
+  }
+  fits <- lapply(c("avg_diastolic_bp", "avg_systolic_bp"), function(outcome) {
+    f <- reformulate("factor(smk_cat)", response = outcome)
+    if (spec$survey_weighted) {
+      svyglm(f, design = design_iptw, family = gaussian())
+    } else {
+      glm(f, data = d, weights = iptw, family = gaussian())
+    }
+  })
+  iptw_fits[[i]] <<- fits
+  bind_rows(lapply(seq_along(fits), function(j) {
+    fit <- fits[[j]]
+    # confint.svyglm uses the survey design's degrees of freedom.
+    ci <- confint(fit)["factor(smk_cat)1", ]
+    data.frame(
+      outcome = c("Diastolic BP", "Systolic BP")[j],
+      estimator = "IPTW", propensity_model = spec$propensity_model,
+      target = spec$target, trimming = spec$trimming,
+      estimate = unname(coef(fit)["factor(smk_cat)1"]),
+      standard_error = sqrt(vcov(fit)["factor(smk_cat)1", "factor(smk_cat)1"]),
+      ci_lower = unname(ci[1]), ci_upper = unname(ci[2]),
+      uncertainty = if (spec$survey_weighted) "Survey design (paper)" else "GLM (paper)"
+    )
+  }))
+}))
+```
+
+### Balance and Weight Diagnostics
+
+For categorical covariates, assess every indicator in the same model matrix used above. Standardized mean differences (SMDs) use a fixed, pre-IPTW pooled within-group standard deviation, computed separately for the analytic-sample and survey-population targets. Survey diagnostics use the **combined** MEC × IPTW weights. Lower absolute SMD indicates better measured balance; effective sample size (ESS) measures weight concentration and is not a survey design-adjusted sample size. Compare each trimmed model with its untrimmed counterpart to assess the balance–precision tradeoff.
+
+```{r}
+a <- nhanesdat_clean$smk_cat
+weighted_column_mean <- function(z, w) colSums(z * w) / sum(w)
+balance_smd <- function(w, reference_weights) {
+  x1 <- X[a == 1, , drop = FALSE]
+  x0 <- X[a == 0, , drop = FALSE]
+  ref1 <- weighted_column_mean(x1, reference_weights[a == 1])
+  ref0 <- weighted_column_mean(x0, reference_weights[a == 0])
+  denominator <- sqrt((ref1 * (1 - ref1) + ref0 * (1 - ref0)) / 2)
+  difference <- weighted_column_mean(x1, w[a == 1]) -
+    weighted_column_mean(x0, w[a == 0])
+  # A constant indicator has zero imbalance only if its difference is zero.
+  ifelse(denominator > 0, difference / denominator,
+         ifelse(abs(difference) < 1e-12, 0, Inf))
+}
+ess <- function(w) sum(w)^2 / sum(w^2)
+
+balance_details <- bind_rows(lapply(seq_len(nrow(iptw_specs)), function(i) {
+  spec <- iptw_specs[i, ]
+  reference <- if (spec$survey_weighted) nhanesdat_clean$WTMECPRP else rep(1, length(a))
+  data.frame(
+    propensity_model = spec$propensity_model, target = spec$target,
+    trimming = spec$trimming, covariate = colnames(X),
+    smd_before = balance_smd(reference, reference),
+    smd_after = balance_smd(iptw_analysis_weights[[i]], reference)
+  )
+}))
+
+weight_diagnostics <- bind_rows(lapply(seq_len(nrow(iptw_specs)), function(i) {
+  spec <- iptw_specs[i, ]
+  p <- baseline_propensity[[spec$propensity_model]]
+  raw <- iptw_weights(a, p)
+  cut <- quantile(raw, trim_quantile, names = FALSE)
+  w <- iptw_analysis_weights[[i]]
+  data.frame(
+    propensity_model = spec$propensity_model, target = spec$target,
+    trimming = spec$trimming, min_propensity = min(p), max_propensity = max(p),
+    iptw_cap = if (spec$trimming == "None") NA_real_ else cut,
+    n_capped = if (spec$trimming == "None") 0L else sum(raw > cut),
+    max_weight_over_mean = max(w) / mean(w),
+    ess_total = ess(w), ess_exposed = ess(w[a == 1]), ess_unexposed = ess(w[a == 0])
+  )
+})) %>%
+  left_join(
+    balance_details %>%
+      group_by(propensity_model, target, trimming) %>%
+      summarise(
+        max_abs_smd_before = max(abs(smd_before)),
+        max_abs_smd_after = max(abs(smd_after)),
+        n_smd_above_0.1 = sum(abs(smd_after) > 0.1), .groups = "drop"
+      ),
+    by = c("propensity_model", "target", "trimming")
+  )
+weight_diagnostics %>%
+  kable(digits = 3, caption = "IPTW balance, overlap, and weight concentration")
+```
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+ggplot(balance_details, aes(abs(smd_after), covariate, color = trimming)) +
+  geom_vline(xintercept = 0.1, linetype = 2, color = "grey50") +
+  geom_point() +
+  facet_wrap(~ propensity_model) +
+  labs(x = "Absolute standardized mean difference after IPTW", y = NULL, color = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
 ## Step 2. Diastolic Blood Pressure Outcome
 
 ```{r}
@@ -204,10 +367,10 @@ results_sbp <- data.frame(
 
 ## Bootstrap Standard Errors
 
-Resample observations with replacement and refit all propensity and outcome models in each replicate. Standard errors are the standard deviations of the bootstrap estimates. The analysis uses the full sample for model fitting, with no bounding or additional cleaning.
+Resample observations with replacement and refit all propensity and outcome models in each replicate. Standard errors are the standard deviations of the bootstrap estimates. The existing AIPW/MLAIPW analysis uses the full sample for model fitting, with no bounding or additional cleaning. Non-survey IPTW baselines share these bootstrap draws, with the 99th-percentile cap recomputed in each replicate. Survey IPTW retains the reference code's design-based inference; it is not passed through this observation-level bootstrap. Its intervals treat estimated propensity weights as fixed.
 
 ```{r}
-B <- 500
+B <- getOption("nhanes.bootstrap_replicates", 500L)
 set.seed(789)
 bootstrap_indices <- replicate(
   B, sample.int(nrow(nhanesdat_clean), replace = TRUE), simplify = FALSE
@@ -245,7 +408,7 @@ bootstrap_results <- bind_rows(lapply(seq_len(B), function(b) {
   X_boot_exposed <- transform(X_boot_outcome, smk_cat = 1)
   X_boot_unexposed <- transform(X_boot_outcome, smk_cat = 0)
 
-  bind_rows(lapply(c("avg_diastolic_bp", "avg_systolic_bp"), function(outcome) {
+  aipw_boot <- bind_rows(lapply(c("avg_diastolic_bp", "avg_systolic_bp"), function(outcome) {
     original_model <- if (outcome == "avg_diastolic_bp") mod_aipw_dbp else mod_aipw_sbp
     outcome_linear <- update(original_model, data = boot_data)
     outcome_rf <- ranger(
@@ -268,9 +431,30 @@ bootstrap_results <- bind_rows(lapply(seq_len(B), function(b) {
         boot_data[[outcome]], A_boot, p, m1_ml, m0_ml
       ))
     )
+  })) %>%
+    pivot_longer(c(AIPW, MLAIPW), names_to = "estimator", values_to = "estimate") %>%
+    mutate(trimming = "None")
+
+  # Reuse the SAME refitted scores and resamples for non-survey IPTW.
+  # Recompute the trimming threshold in every bootstrap replicate.
+  iptw_boot <- bind_rows(lapply(seq_along(boot_propensity), function(j) {
+    bind_rows(lapply(c("None", "99th-percentile cap"), function(trimming) {
+      w <- iptw_weights(A_boot, boot_propensity[[j]], trimming != "None")
+      bind_rows(lapply(c("avg_diastolic_bp", "avg_systolic_bp"), function(outcome) {
+        y <- boot_data[[outcome]]
+        data.frame(
+          replicate = b,
+          outcome = if (outcome == "avg_diastolic_bp") "Diastolic BP" else "Systolic BP",
+          propensity_model = results_dbp$propensity_model[j], estimator = "IPTW",
+          trimming = trimming,
+          estimate = weighted.mean(y[A_boot == 1], w[A_boot == 1]) -
+            weighted.mean(y[A_boot == 0], w[A_boot == 0])
+        )
+      }))
+    }))
   }))
-})) %>%
-  pivot_longer(c(AIPW, MLAIPW), names_to = "estimator", values_to = "estimate")
+  bind_rows(aipw_boot, iptw_boot)
+}))
 
 # Stop rather than silently discard undefined estimates from unbounded scores.
 if (any(!is.finite(bootstrap_results$estimate))) {
@@ -278,7 +462,7 @@ if (any(!is.finite(bootstrap_results$estimate))) {
 }
 
 bootstrap_se <- bootstrap_results %>%
-  group_by(outcome, propensity_model, estimator) %>%
+  group_by(outcome, propensity_model, estimator, trimming) %>%
   summarise(bootstrap_se = sd(estimate), .groups = "drop")
 ```
 
@@ -292,7 +476,8 @@ all_results <- bind_rows(
   mutate(results_sbp, outcome = "Systolic BP")
 ) %>%
   pivot_longer(c(AIPW, MLAIPW), names_to = "estimator", values_to = "estimate") %>%
-  left_join(bootstrap_se, by = c("outcome", "propensity_model", "estimator")) %>%
+  mutate(trimming = "None") %>%
+  left_join(bootstrap_se, by = c("outcome", "propensity_model", "estimator", "trimming")) %>%
   mutate(
     ci_lower = estimate - qnorm(0.975) * bootstrap_se,
     ci_upper = estimate + qnorm(0.975) * bootstrap_se
@@ -323,6 +508,66 @@ ggplot(all_results, aes(x = propensity_model, y = estimate, color = estimator)) 
   coord_flip() +
   facet_wrap(~ outcome) +
   labs(x = NULL, y = "Average treatment effect (mm Hg)", color = NULL) +
+  theme_minimal() +
+  theme(legend.position = "bottom")
+```
+
+## Compare IPTW Baselines with AIPW and MLAIPW
+
+The analytic-sample table compares IPTW, AIPW, and MLAIPW on the same children using the same observation-level bootstrap. For non-survey IPTW, `iptw_results` above also retains the original reference GLM uncertainty; the table below replaces it with bootstrap uncertainty for comparison. The survey-population table retains the paper's `svyglm` design-based standard errors and intervals. Its target and uncertainty calculation differ from those of the existing AIPW estimates.
+
+Better measured balance and less weight concentration support a propensity specification, but do not prove lower causal bias. A smaller effect, narrower interval, or significant result does not establish that a model is better. Trimming may improve stability while worsening balance and introducing bias. These comparisons retain the existing in-sample model fitting; they do not provide an out-of-sample assessment or cross-fitted inference.
+
+```{r}
+iptw_comparison <- iptw_results %>%
+  left_join(
+    bootstrap_se %>% filter(estimator == "IPTW"),
+    by = c("outcome", "propensity_model", "estimator", "trimming")
+  ) %>%
+  mutate(
+    standard_error = if_else(target == "Analytic sample", bootstrap_se, standard_error),
+    ci_lower = if_else(target == "Analytic sample",
+                       estimate - qnorm(0.975) * standard_error, ci_lower),
+    ci_upper = if_else(target == "Analytic sample",
+                       estimate + qnorm(0.975) * standard_error, ci_upper),
+    uncertainty = if_else(target == "Analytic sample", "Observation bootstrap", uncertainty)
+  ) %>%
+  select(-bootstrap_se)
+
+comparison_results <- bind_rows(
+  all_results %>%
+    rename(standard_error = bootstrap_se) %>%
+    mutate(target = "Analytic sample", trimming = "None", uncertainty = "Observation bootstrap"),
+  iptw_comparison
+) %>%
+  select(target, outcome, estimator, propensity_model, trimming,
+         estimate, standard_error, ci_lower, ci_upper, uncertainty)
+
+comparison_results %>%
+  filter(target == "Analytic sample") %>%
+  select(-target, -uncertainty) %>%
+  arrange(outcome, propensity_model, estimator, trimming) %>%
+  kable(digits = 3, caption = "Analytic-sample effects: IPTW versus existing AIPW/MLAIPW")
+
+comparison_results %>%
+  filter(target == "Survey population") %>%
+  select(-target) %>%
+  kable(digits = 3, caption = "Survey-population IPTW baselines: paper design and inference")
+```
+
+```{r}
+#| fig-width: 11
+#| fig-height: 9
+comparison_plot <- comparison_results %>%
+  mutate(method = if_else(estimator == "IPTW", paste("IPTW:", trimming), estimator))
+ggplot(comparison_plot, aes(propensity_model, estimate, color = method)) +
+  geom_hline(yintercept = 0, linetype = 2, color = "grey50") +
+  geom_errorbar(aes(ymin = ci_lower, ymax = ci_upper), width = 0.15,
+                position = position_dodge(width = 0.7)) +
+  geom_point(position = position_dodge(width = 0.7), size = 2) +
+  coord_flip() +
+  facet_wrap(vars(target, outcome), scales = "free_y", ncol = 2) +
+  labs(x = NULL, y = "Exposure effect (mm Hg), with 95% confidence interval", color = NULL) +
   theme_minimal() +
   theme(legend.position = "bottom")
 ```

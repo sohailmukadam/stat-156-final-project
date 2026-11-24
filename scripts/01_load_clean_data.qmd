@@ -16,11 +16,11 @@ library(tmle)   # Targeted maximum likelihood estimation
 
 ## Data Sources
 
--   Demographic data: [https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/P_DEMO.XPT](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_DEMO.xpt)
+- Demographic data: [https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/P_DEMO.XPT](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_DEMO.xpt)
 
--   Blood pressure data: [https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/P_BPXO.XPT](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_BPXO.xpt)
+- Blood pressure data: [https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/P_BPXO.XPT](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_BPXO.xpt)
 
--   Smoking in household questionnaire data: [https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/P_SMQFAM.XPT](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_SMQFAM.xpt)
+- Smoking in household questionnaire data: [https://wwwn.cdc.gov/Nchs/Nhanes/2017-2018/P_SMQFAM.XPT](https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_SMQFAM.xpt)
 
 ## Loading and Cleaning Datasets
 
