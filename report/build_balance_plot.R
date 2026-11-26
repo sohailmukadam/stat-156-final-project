@@ -1,0 +1,8 @@
+library(tidyr);library(ggplot2)
+bal<-read.csv('report/paper_assets/balance.csv')
+names_map<-c('Female','Age 9','Age 10','Age 11','Other Hispanic','Non-Hispanic White','Non-Hispanic Black','Other race / multiracial','PIR 1.3-3.5','PIR above 3.5','PIR unknown')
+bal$covariate<-factor(names_map,rev(names_map))
+bl<-pivot_longer(bal,-covariate,names_to='Weighting',values_to='SMD')
+bl$Weighting<-factor(bl$Weighting,c('raw','survey','iptw','combined'),c('Unadjusted','Survey only','IPTW only','Survey + IPTW'))
+p<-ggplot(bl,aes(abs(SMD),covariate,color=Weighting,shape=Weighting))+geom_vline(xintercept=.1,linetype=2,color='grey60')+geom_point(size=2)+theme_bw(base_size=10)+theme(legend.position='bottom')+labs(x='Absolute standardized mean difference',y=NULL,color=NULL,shape=NULL)
+ggsave('report/paper_assets/balance.pdf',p,width=7,height=4)

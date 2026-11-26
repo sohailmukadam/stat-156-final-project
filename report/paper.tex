@@ -1,0 +1,266 @@
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern,microtype}
+\usepackage{amsmath,amssymb,booktabs,graphicx,longtable,array}
+\usepackage{float,placeins,listings,xcolor}
+\usepackage{xurl}
+\usepackage[hidelinks]{hyperref}
+\usepackage{natbib}
+\setlength{\parskip}{4pt}
+\setlength{\parindent}{0pt}
+\renewcommand{\arraystretch}{1.13}
+\lstset{language=R,basicstyle=\ttfamily\scriptsize,breaklines=true,columns=fullflexible,keepspaces=true,showstringspaces=false,commentstyle=\color{gray},frame=single,rulecolor=\color{lightgray},numbers=left,numberstyle=\tiny\color{gray},numbersep=6pt}
+\title{Household Smoking and Children's Blood Pressure:\\Replication and Re-analysis Using Survey Weighting and Doubly Robust Estimation}
+\author{Sohail Mukadam and Kaitlyn Zhou\\[3pt]\small University of California, Berkeley\\\small STAT 156 Final Project}
+\date{November 26, 2026}
+\begin{document}
+\maketitle
+\begin{abstract}
+We replicate the inverse probability of treatment weighting (IPTW) analysis in Burgos-Ochoa and Clouth's study of household smoking and children's blood pressure, then extend it using methods from STAT 156. We use NHANES 2017--March 2020 data for 1,009 children aged 8--11 and adjust for age, sex, race/ethnicity, and poverty. Our re-analysis compares 48 combinations of two propensity models, survey weighting, weight capping, two blood pressure outcomes, and three estimators: IPTW, linear augmented IPTW (AIPW), and regression-tree AIPW. The survey-weighted IPTW estimates are 0.69 mm Hg for diastolic pressure (95\% CI: $-1.01$, 2.39) and $-0.25$ mm Hg for systolic pressure (95\% CI: $-2.50$, 2.01). Across survey-weighted specifications, estimates range from 0.49 to 0.78 mm Hg for diastolic pressure and $-0.52$ to $-0.10$ mm Hg for systolic pressure. All 48 confidence intervals include zero. The results are fairly stable across the choices examined, but uncertainty, possible unmeasured confounding, and limitations of the bootstrap prevent a strong causal conclusion.
+\end{abstract}
+
+\section*{Contribution}
+This is a joint report by Sohail Mukadam and Kaitlyn Zhou. An individual division of work is not specified.
+
+\section{Introduction}
+Survey data can help answer causal questions, but adjusting for confounding and accounting for how the sample was collected are separate tasks. Burgos-Ochoa and Clouth's \emph{Causal Inference and Survey Data in Paediatric Epidemiology: Generalising Treatment Effects From Observational Data} illustrates this distinction using household smoking and blood pressure among children aged 8--11 \citep{burgos}. The article was first published online in 2025 and appears in the February 2026 issue. Its main methodological question is how to combine causal estimators with survey weights to estimate a population average treatment effect. It compares regression adjustment, IPTW, g-computation, and targeted maximum likelihood estimation (TMLE). The authors find small estimated effects with substantial uncertainty, and wider intervals when survey weights are included.
+
+Our project asks whether the estimated effects change when we add interactions to the propensity model, cap unusually large treatment weights, and use AIPW with either a linear or a simple tree outcome model. These changes connect the paper to propensity scores and doubly robust estimation from STAT 156. We retain the original sample, exposure, outcomes, and adjustment variables to make comparisons easier to interpret. We replicate the paper's IPTW analysis and reference regressions; our extension is a 48-specification sensitivity analysis. The weighted results remain close to zero across these choices. We do not interpret this stability as proof that household smoking has no effect.
+
+\section{Data}
+\subsection{Source and sample construction}
+We use the NHANES 2017--March 2020 pre-pandemic release, which combines interviews with examinations in mobile examination centers (MECs). The release combines the 2017--2018 cycle with the incomplete 2019--2020 cycle and supplies weights for the combined period \citep{demo}. We merge demographics (\texttt{P\_DEMO}), oscillometric blood pressure (\texttt{P\_BPXO}), and household smoking (\texttt{P\_SMQFAM}) by respondent identifier, \texttt{SEQN}.
+
+The cleaning code begins with 15,560 respondents, keeps the 14,300 with positive MEC weights, and restricts the sample to 1,247 children aged 8--11. We remove 195 children missing at least one of the two average blood pressure outcomes and then 43 missing valid smoking information. The final sample contains 1,009 children: 317 exposed and 692 unexposed. These exclusions and the final sample size match the published study. Missing income information is retained as an unknown poverty category, as in the supplied code. Matching the sample size supports the replication but does not by itself establish that every variable or estimate matches.
+
+\subsection{Exposure, outcomes, and adjustment variables}
+The exposure $A$ equals one if at least one household member smokes and zero otherwise. The questionnaire records zero, one, or two or more household smokers in \texttt{SMD460}. Refused, unknown, or missing responses are excluded. This variable measures living with a smoker; it does not directly measure how much smoke reaches the child or whether smoking occurs indoors \citep{smoking}.
+
+We analyze systolic blood pressure (SBP) and diastolic blood pressure (DBP), both in mm Hg. For each outcome, we average the available readings out of three and round the result to the nearest integer, following the project's cleaning code. We adjust for sex, age, race/ethnicity, and the family income-to-poverty ratio (PIR). All four enter the models as categorical variables. Poverty categories are PIR below 1.3, from 1.3 through 3.5, above 3.5, and unknown. These are the study's income categories; the lowest group includes families above the official poverty cutoff of PIR $=1$. Potential mediators such as obesity are excluded to preserve the interpretation as a total effect, following the original analysis.
+
+\subsection{Survey design and summary statistics}
+The survey-weighted analysis uses the MEC examination weight, \texttt{WTMECPRP}, and masked design variables \texttt{SDMVSTRA} and \texttt{SDMVPSU}. There are 24 strata and 49 distinct stratum--PSU pairs in our analytic sample. Although the PSU labels take only three distinct values, they repeat across strata and must be treated as nested units. Survey weights address unequal representation in the sample; treatment weights address measured confounding.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Replicated descriptive statistics for 1,009 children. Continuous entries are means (standard errors); other entries are percentages.}
+\label{tab:desc}
+\begin{tabular}{lrr}\toprule
+Characteristic & Unweighted & Survey-weighted\\\midrule
+\input{paper_assets/descriptives.tex}
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:desc} shows that weighting changes the sample composition more than the average blood pressure. The share living with a smoker falls from 31.4\% to 24.7\%. Non-Hispanic White children account for 28.9\% of the sample but 48.7\% after weighting, while the corresponding percentages for non-Hispanic Black children are 26.8\% and 13.4\%. These differences help explain why population estimates can differ from unweighted estimates.
+
+The exposure prevalence, sex and race/ethnicity percentages, and outcome means and standard errors reproduce the original Table 3 at its reported precision. Our weighted share with PIR above 3.5 is 34.6\%, compared with 35.6\% printed in the paper. We retain the value calculated from the data rather than changing it to match the published table. We also report the unknown-PIR group, which is not separately displayed there.
+
+\section{Replication}
+\subsection{Causal question and identification}
+Our target is the average effect of living with a household smoker on blood pressure among U.S. civilian, noninstitutionalized children aged 8--11. Let $Y_i(1)$ and $Y_i(0)$ be child $i$'s potential blood pressures under household exposure and no exposure. Let $X_i$ contain the four adjustment variables. The population average treatment effect is
+\begin{equation}
+\tau_{\mathcal P}=E_{\mathcal P}\{Y(1)-Y(0)\}.
+\end{equation}
+A positive effect means higher blood pressure under exposure. The unweighted analysis targets the covariate distribution of the observed sample; the weighted analysis aims to represent the population. Neither procedure makes household smoking randomized.
+
+Identification relies on three main causal assumptions. \emph{Consistency} requires
+\begin{equation}
+Y_i=A_iY_i(1)+(1-A_i)Y_i(0).
+\end{equation}
+In words, the observed blood pressure equals the potential outcome for the child's actual exposure. We also assume no interference between study units. This is a simplified description because the exposure is shared within households and can differ in intensity and duration.
+
+\emph{Conditional exchangeability} requires
+\begin{equation}
+\{Y(1),Y(0)\}\mathbin{\perp\!\!\!\perp} A\mid X.
+\end{equation}
+After conditioning on the measured covariates, exposed and unexposed children must be comparable in their potential blood pressures. This would fail if an omitted factor, such as parental stress, affected both household smoking and the child's blood pressure.
+
+\emph{Positivity} requires
+\begin{equation}
+0<e(x)<1,\qquad e(x)=P(A=1\mid X=x),
+\end{equation}
+for covariate patterns in the target population. Both exposure conditions must be possible for the children whose effects we want to estimate. Under these assumptions, the adjustment formula is
+\begin{equation}
+\tau_{\mathcal P}=E_{\mathcal P}\{m_1(X)-m_0(X)\},\qquad
+m_a(x)=E(Y\mid A=a,X=x).
+\end{equation}
+
+Generalizing the complete-case results requires further assumptions about selection. If $R$ indicates inclusion with observed exposure and outcomes, a sufficient additional condition is $E\{Y(a)\mid X,R=1\}=E\{Y(a)\mid X\}$, with positive inclusion probability and appropriate recovery of the population covariate distribution. The supplied MEC weights adjust for the survey's sampling and nonresponse procedures, but do not automatically correct our additional complete-case exclusions. We therefore interpret the population target with this limitation.
+
+\subsection{Paper IPTW estimator}
+The replication fits a main-effects logistic propensity model,
+\begin{equation}
+\operatorname{logit}\{\widehat e(X_i)\}=\widehat\alpha_0+
+\widehat\alpha^{\mathsf T}f(X_i),
+\end{equation}
+where $f(X_i)$ contains indicators for sex, age, race/ethnicity, and poverty category. The unweighted version uses \texttt{glm}; the weighted version uses \texttt{svyglm}, both with the quasibinomial family. We calculate the unstabilized treatment weight
+\begin{equation}
+u_i=\frac{A_i}{\widehat e(X_i)}+\frac{1-A_i}{1-\widehat e(X_i)}.
+\end{equation}
+Let $s_i=1$ without survey weighting and $s_i=\texttt{WTMECPRP}_i$ with it. The exposure coefficient from the weighted regression of $Y$ on an intercept and $A$ is the normalized difference
+\begin{equation}
+\widehat\tau_{\mathrm{IPTW}}=
+\frac{\sum_i s_i u_i A_iY_i}{\sum_i s_i u_i A_i}
+-\frac{\sum_i s_i u_i(1-A_i)Y_i}{\sum_i s_i u_i(1-A_i)}.
+\end{equation}
+The survey version uses $s_i u_i$ as the final analysis weight and retains strata and nested PSUs. We also fit unadjusted and covariate-adjusted linear regressions, with and without survey weights, as reference analyses.
+
+We retain the interval calculations in the supplied IPTW code: \texttt{confint()} from the weighted Gaussian \texttt{glm} without survey weights and from \texttt{svyglm} with survey weights. These calculations treat estimated treatment weights as fixed. In particular, the unweighted Gaussian model interval is not a survey sandwich interval. This distinction matters when comparing uncertainty across estimators.
+
+\subsection{Replicated results}
+The replication produces small effects with intervals covering zero (Table~\ref{tab:rep}). Survey weighting moves the IPTW DBP estimate from 0.14 to 0.69 mm Hg and the SBP estimate from $-0.68$ to $-0.25$ mm Hg. The weighted intervals are wider. The reference regressions also show that accounting for measured covariates can change the estimates: weighted SBP changes from 0.52 mm Hg before adjustment to $-0.20$ mm Hg afterward.
+
+\begin{table}[htbp]\centering\small
+\caption{Replication of the project's supplied regression and IPTW code. Effects and confidence limits are in mm Hg.}
+\label{tab:rep}
+\begin{tabular}{lllrr}\toprule
+Outcome & Method & Survey weights & Effect & 95\% CI\\\midrule
+\input{paper_assets/replication.tex}
+\end{tabular}
+\end{table}
+
+These findings reproduce the direction and broad uncertainty pattern reported in the paper: a small positive DBP estimate and an SBP estimate near zero. Our numerical table is a reproduction of the supplied code. We have not verified exact equality against the published supplementary Table S3, so we do not claim a digit-for-digit replication of that table. Our main replication focuses on IPTW and reference regressions; it does not reproduce every g-computation or TMLE interval in the original article.
+
+\subsection{Overlap, balance, and robustness}
+Diagnostics support adjustment for the measured covariates, although they cannot establish exchangeability. The fitted main-effects propensity scores range from 0.029 to 0.628 without survey weighting and 0.020 to 0.639 with it. There are no fitted values near one, but some children have low predicted exposure probabilities. The largest survey-fitted treatment weight is 23.23. These are model-based diagnostics and cannot rule out sparse joint covariate patterns.
+
+We assess balance using standardized mean differences (SMDs) for nonreference indicator levels of all four covariates. For each indicator, the numerator is the weighted exposed-minus-unexposed mean, and the denominator is the square root of the average of the two unweighted within-group variances. We keep this denominator fixed across weighting schemes. The maximum absolute SMD falls from 0.50 before weighting to 0.056 after unweighted IPTW. Starting with survey weights alone, it falls from 0.77 to 0.094 after adding treatment weights. All displayed adjusted differences are below the descriptive benchmark of 0.10 (Figure~\ref{fig:balance}). This is evidence of measured balance, not a test for hidden confounding.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=.95\linewidth]{paper_assets/balance.pdf}
+\caption{Measured covariate balance before and after IPTW. The dashed line marks an absolute SMD of 0.10. Labels identify indicator levels from the NHANES variables; the omitted reference levels are male, age 8, Mexican American, and PIR below 1.3.}
+\label{fig:balance}
+\end{figure}
+
+Our robustness check caps the largest treatment weights at their sample 99th percentile. Under the paper propensity model with survey weights, the DBP estimate changes from 0.69 to 0.76 mm Hg and the SBP estimate from $-0.25$ to $-0.10$ mm Hg. Both capped intervals still include zero. This check uses the same observations and adjustment set, so it isolates sensitivity to the largest treatment weights. The broader re-analysis below extends this comparison across all model settings.
+
+\section{Re-analysis}
+\subsection{The 48 specifications}
+Our extension varies five choices while retaining the original data and adjustment variables (Table~\ref{tab:grid}). The count is $2\times2\times2\times2\times3=48$ estimates, or 24 for each outcome. These are related specifications fitted to the same children, not independent studies or 48 distinct identification strategies.
+
+\begin{table}[htbp]\centering\small
+\caption{Choices defining the re-analysis.}\label{tab:grid}
+\begin{tabular}{p{.27\linewidth}p{.63\linewidth}}\toprule
+Choice & Options\\\midrule
+Propensity model & Paper main-effects logistic; logistic with sex-by-age and sex-by-poverty interactions\\
+Survey weighting & Off; on in model fitting and averaging\\
+Treatment-weight cap & None; upper cap at the sample 99th percentile\\
+Outcome & Diastolic; systolic blood pressure\\
+Estimator & Paper IPTW; linear AIPW; regression-tree AIPW\\\bottomrule
+\end{tabular}
+\end{table}
+
+The interaction propensity model allows the association of age and poverty with smoking exposure to differ by sex. It adds flexibility while keeping the same covariate set. The trimming option is an upper cap, $u_i^c=\min(u_i,c_{.99})$, computed from treatment weights across all children in the fitted sample. We cap $u_i$ before multiplying by survey weights; we do not cap the combined weights or remove children. For AIPW, the cap applies only to the residual correction below.
+
+\subsection{Augmented inverse probability weighting}
+AIPW combines a propensity model with an outcome model, using the doubly robust approach covered in the course textbook \citep{ding}. For each child, we predict blood pressure under exposure, $\widehat m_1(X_i)$, and no exposure, $\widehat m_0(X_i)$. The untrimmed estimator is
+\begin{align}
+\widehat\tau_{\mathrm{AIPW}}=\frac{1}{\sum_i s_i}\sum_i s_i\bigg[&\widehat m_1(X_i)-\widehat m_0(X_i)\nonumber\\
+&+\frac{A_i\{Y_i-\widehat m_1(X_i)\}}{\widehat e(X_i)}
+-\frac{(1-A_i)\{Y_i-\widehat m_0(X_i)\}}{1-\widehat e(X_i)}\bigg].
+\end{align}
+The first term is outcome standardization. The remaining terms correct the predictions using observed residuals and inverse exposure probabilities. Within each propensity, survey, and capping setting, all three estimators use the same propensity scores.
+
+Untrimmed AIPW is doubly robust: with identification, appropriate population weighting, and suitable estimation conditions, it is consistent if either the propensity model or the outcome mean model is correct. To see the outcome-model case, if $\widehat m_a$ converges to $m_a$, then $E\{Y-m_a(X)\mid A=a,X\}=0$, so the correction has conditional mean zero. In the propensity-model case, inverse probability weighting corrects the conditional prediction errors. Double robustness does not remove bias from omitted confounders.
+
+Our linear outcome model includes exposure and the four categorical covariates as main effects. The alternative is an \texttt{rpart} regression tree with maximum depth three, a minimum of 30 observations per terminal node, complexity parameter 0.01, and no cross-validation. A tree can capture interactions and nonlinear patterns without specifying each in advance, but a shallow tree can also miss useful structure. Both models are fitted using survey weights when that option is on. Predictions and fitting use the same data; we do not use sample splitting or cross-fitting.
+
+In the capped AIPW variants, we replace the inverse weight in the observed residual term with $u_i^c$. This can reduce sensitivity to unusual observations, but it changes the estimator. A correct propensity model alone no longer guarantees consistency after capping. A correct outcome model can still make the residual correction mean zero. We therefore treat capped AIPW as a sensitivity analysis rather than assigning it the full untrimmed double-robustness guarantee.
+
+\subsection{Confidence intervals and comparison strategy}
+We use 500 bootstrap samples of children drawn with replacement for the AIPW intervals. In each sample we refit both propensity specifications and both outcome models, recalculate the capping threshold, and compute the grid of estimates. The bootstrap standard deviation estimates the standard error, and the 2.5th and 97.5th percentiles define the interval. All 500 draws completed, yielding 24,000 bootstrap estimates. The seed for resampling is 789.
+
+This follows the individual-resampling percentile approach used for bootstrap estimators in the paper, with 500 rather than 10,000 draws to reduce runtime. It is an adaptation for AIPW, not an exact reproduction of the paper's estimator or bootstrap run. IPTW retains its original model intervals, although we also save bootstrap standard errors for it. The individual bootstrap does not preserve NHANES strata and clusters. Consequently, weighted AIPW point estimates incorporate survey weights, but their intervals are not fully design-based. We cannot use interval widths alone to rank IPTW and AIPW efficiency.
+
+We compare specifications by changing one choice while holding the others fixed. This avoids attributing a difference to interactions when it also reflects a change in survey weighting or estimator. We do not select a preferred model by statistical significance or interpret the 48 correlated intervals as independent tests.
+
+\subsection{Results and comparison with the replication}
+The main-effects, untrimmed AIPW results are close to IPTW (Table~\ref{tab:aipw}). With survey weighting, linear and tree AIPW estimate DBP effects of 0.57 and 0.72 mm Hg, compared with 0.69 for IPTW. For SBP, their estimates are $-0.40$ and $-0.38$ mm Hg, compared with $-0.25$ for IPTW. The outcome-model additions therefore change the numerical estimates modestly without changing the overall interpretation.
+
+\begin{table}[htbp]\centering\small
+\caption{IPTW and AIPW with the paper propensity model and no capping. IPTW uses model intervals; AIPW uses 500-draw percentile intervals.}\label{tab:aipw}
+\begin{tabular}{lllrr}\toprule
+Outcome & Survey weights & Estimator & Effect & 95\% CI\\\midrule
+\input{paper_assets/baseline_aipw.tex}
+\end{tabular}
+\end{table}
+
+Across all 12 survey-weighted specifications for each outcome, the DBP estimates range from 0.49 to 0.78 mm Hg and SBP estimates range from $-0.52$ to $-0.10$ mm Hg. Without survey weights, the corresponding ranges are 0.06 to 0.18 and $-0.76$ to $-0.52$ mm Hg. All 48 intervals include zero. Figure~\ref{fig:grid} shows the complete pattern; Appendix~\ref{app:results} gives every estimate and interval.
+
+\begin{figure}[htbp]\centering
+\includegraphics[width=\linewidth]{paper_assets/grid.pdf}
+\caption{All 48 specifications. Points within a setting use different estimators. Each column contains 12 specifications per outcome. Interval methods differ between IPTW and AIPW, so widths do not directly measure relative efficiency.}
+\label{fig:grid}
+\end{figure}
+
+Adding the propensity interactions changes matched estimates by at most 0.14 mm Hg in absolute value. Capping changes them by at most 0.27 mm Hg; in this dataset all capped-minus-uncapped differences are positive. This moves the negative SBP estimates toward zero and increases the positive DBP estimates. Relative to IPTW, the largest absolute change is 0.22 mm Hg for linear AIPW and 0.17 mm Hg for tree AIPW. These are descriptive comparisons of fitted specifications, rather than estimated biases or differences with their own confidence intervals.
+
+Capping reduces weight concentration, particularly under the interaction propensity model. We summarize concentration using Kish's effective sample size,
+\begin{equation}
+\mathrm{ESS}=\frac{(\sum_i w_i)^2}{\sum_i w_i^2},\qquad w_i=s_i u_i.
+\end{equation}
+For the survey-weighted paper model, ESS rises from 341 to 350 after capping. For the survey-weighted interaction model, it rises from 282 to 377. Eleven children have capped treatment weights in each setting. This ESS measures unequal weighting; it is not the sample size adjusted for the full survey design. A larger ESS also does not establish improved covariate balance or lower bias.
+
+Survey weighting shifts the estimates more visibly than many of the model adjustments. It changes the population emphasized in the final average and changes the fitted nuisance models. With heterogeneous effects or model misspecification, either change can affect the estimates. The weighted and unweighted answers should therefore not be treated as competing estimates of an identical target without further assumptions.
+
+\section{Discussion and conclusion}
+Our replication and re-analysis lead to a similar substantive conclusion: the estimated DBP effect is small and positive, while the estimated SBP effect is small and negative, with substantial uncertainty for both. Interactions, capping, and AIPW do not materially change this pattern in the specifications examined. This agrees with the original paper's cautious interpretation. An interval including zero does not prove a zero effect, and the negative SBP estimates do not establish a protective effect of household smoking.
+
+Several limitations remain despite agreement across models. First, the four measured covariates may leave substantial confounding. Balance diagnostics only concern included variables, and coarse poverty categories may not capture all relevant socioeconomic differences. Second, living with a smoker is an imperfect measure of smoke exposure and combines different intensities, durations, and household practices. Third, the cross-sectional data offer limited information about exposure history and timing. Fourth, excluding 238 eligible children for missing outcomes or exposure can introduce selection bias that the supplied survey weights do not necessarily remove. Keeping missing PIR as a category also does not recover the unavailable income information.
+
+The inference and model checks have limits as well. IPTW intervals condition on estimated weights, the AIPW bootstrap resamples individuals rather than survey clusters, and the tree is fitted and evaluated on the same observations. The 500-draw bootstrap adds Monte Carlo variability to the reported endpoints. We did not run a simulation with known treatment effects, so this study cannot compare bias or interval coverage. Our 48-specification exercise is an empirical robustness analysis. A useful next step would combine design-aware resampling with stronger investigation of missing data and unmeasured confounding.
+
+The main lesson is that the target population, confounding adjustment, and statistical uncertainty must be considered together. AIPW gives a useful extension by combining treatment and outcome models, but its benefits still depend on the causal assumptions and the way the survey data are analyzed. Our results support stability across the modeling choices studied, while leaving the causal effect uncertain.
+
+\section*{Software and supplementary material}
+Analyses were run in R 4.6.0 using \texttt{survey} 4.5, \texttt{rpart} 4.1.27, \texttt{dplyr} 1.2.1, \texttt{tidyr} 1.3.2, and \texttt{ggplot2} 4.0.4. The project repository is \url{https://github.com/sohailmukadam/stat-156-final-project}. The cleaning code is in \path{scripts/01_load_clean_data.qmd}, the supplied replication is in \path{scripts/02_causal_analysis.qmd}, and the 48-specification analysis is in \path{scripts/05_causal_analysis_simple.qmd}. The appendices include the cleaning and re-analysis code, and the accompanying files include all 48 results.
+
+\section*{Acknowledgments}
+We acknowledge Burgos-Ochoa and Clouth for the original methodological example and the National Center for Health Statistics for making NHANES data publicly available.
+
+\begin{thebibliography}{9}
+\bibitem[Burgos-Ochoa and Clouth(2026)]{burgos}
+Burgos-Ochoa, L. and Clouth, F. J. (2026).
+Causal Inference and Survey Data in Paediatric Epidemiology: Generalising Treatment Effects From Observational Data.
+\emph{Paediatric and Perinatal Epidemiology}, 40(2), 222--230. First published online July 14, 2025. \url{https://doi.org/10.1111/ppe.70042}.
+\bibitem[Ding(2024)]{ding}
+Ding, P. (2024). \emph{A First Course in Causal Inference}. Chapman \& Hall/CRC. \url{https://arxiv.org/abs/2305.18793}.
+\bibitem[National Center for Health Statistics(2021a)]{demo}
+National Center for Health Statistics (2021a).
+NHANES 2017--March 2020: Demographic Variables and Sample Weights (P\_DEMO). Documentation and codebook.
+\url{https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_DEMO.htm}.
+\bibitem[National Center for Health Statistics(2021b)]{smoking}
+National Center for Health Statistics (2021b).
+NHANES 2017--March 2020: Smoking---Household Smokers (P\_SMQFAM). Documentation and codebook.
+\url{https://wwwn.cdc.gov/Nchs/Data/Nhanes/Public/2017/DataFiles/P_SMQFAM.htm}.
+\end{thebibliography}
+
+\clearpage\appendix
+\section{Complete re-analysis results}\label{app:results}
+Tables~\ref{tab:dbp48} and \ref{tab:sbp48} report all 48 estimates. Main and Interaction identify the propensity model; Cap means an upper cap at the 99th percentile of treatment weights. SE is the reported model standard error for IPTW and bootstrap standard error for AIPW. Effects, SEs, and interval endpoints are in mm Hg. The unrounded results are saved in \texttt{results\_48.csv}.
+\begin{table}[htbp]\centering\footnotesize
+\caption{All 24 diastolic blood pressure specifications.}\label{tab:dbp48}
+\begin{tabular}{lll l rrr}\toprule
+Propensity & Survey & Cap & Estimator & Effect & SE & 95\% CI\\\midrule
+\input{paper_assets/grid_dbp.tex}
+\end{tabular}
+\end{table}
+\clearpage
+\begin{table}[htbp]\centering\footnotesize
+\caption{All 24 systolic blood pressure specifications.}\label{tab:sbp48}
+\begin{tabular}{lll l rrr}\toprule
+Propensity & Survey & Cap & Estimator & Effect & SE & 95\% CI\\\midrule
+\input{paper_assets/grid_sbp.tex}
+\end{tabular}
+\end{table}
+
+\clearpage
+\section{Reproducible analysis code}
+The following code is extracted from the first three R chunks of \texttt{05\_causal\_analysis\_simple.qmd}, which calculate the full grid and intervals. Run \texttt{Rscript ../report/analysis\_48.R} from the project's \texttt{scripts} directory after creating \texttt{data/nhanes\_clean.rds}. It saves the results as CSV and RDS files. The original Quarto file contains additional plotting and comparison commands. Bootstrap fits use weighted \texttt{glm} for point estimates rather than recomputing survey-model standard errors; the estimating equations for the regression coefficients are unchanged.
+\lstinputlisting{analysis_48.R}
+\clearpage
+\section{Data-cleaning code}
+This code reproduces the project's cleaning operations. The unused \texttt{tmle} import is omitted; no cleaning rules are changed. Run it from \texttt{scripts/} with the three public XPT files in \texttt{data/}.
+\lstinputlisting{cleaning.R}
+\end{document}
