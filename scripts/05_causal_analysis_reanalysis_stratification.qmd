@@ -1,0 +1,290 @@
+---
+title: "05_reanalysis_stratification"
+format: html
+editor: visual
+---
+
+This analysis starts from the **Inverse Probability of Treatment Weighting without Survey Weights** section of the supplied authors' code. It uses the same cleaned children, categorical covariates, logistic propensity model, and blood-pressure outcomes. The comparison changes the adjustment method from IPTW to **propensity-score stratification into five groups**. No survey weights, trimming, interactions, or additional outcome models are added.
+
+The IPTW estimates are the replication reference. Stratification is an extension: compare exposed and unexposed children within each propensity-score group, then average the five differences using each group's fraction of the analytic sample. Effects are in mm Hg, exposed minus unexposed, and describe the analytic sample.
+
+## Packages
+
+```{r}
+# Load required packages
+library(dplyr) # Data manipulation
+library(knitr) # Formatted tables
+```
+
+## Load Clean Data
+
+```{r}
+# Load the same cleaned dataset used in the replication file
+nhanesdat_clean <- readRDS("../data/nhanes_clean.rds")
+```
+
+## Estimate Propensity Scores and Calculate IPTW
+
+```{r}
+# Use the original paper's unweighted propensity model
+mod_pred_A <- glm(
+  formula = factor(smk_cat) ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+    factor(RIDRETH1) + factor(poverty_cat),
+  family = quasibinomial(),
+  data = nhanesdat_clean
+)
+
+# Keep the original IPTW construction for the reference estimates
+new_data_ipw <- nhanesdat_clean %>%
+  mutate(
+    propensity = predict(mod_pred_A, newdata = nhanesdat_clean, type = "response"),
+    iptw = (smk_cat / propensity) + ((1 - smk_cat) / (1 - propensity))
+  )
+stopifnot(mod_pred_A$converged,
+          all(is.finite(new_data_ipw$propensity)),
+          all(new_data_ipw$propensity > 0 & new_data_ipw$propensity < 1))
+```
+
+## Replicate IPTW without Survey Weights
+
+### Diastolic Blood Pressure Outcome
+
+```{r}
+# Fit the same exposure-only IPTW regression as the paper
+mod_iptw_dbp <- glm(
+  formula = avg_diastolic_bp ~ factor(smk_cat),
+  family = gaussian(),
+  data = new_data_ipw,
+  weights = iptw
+)
+
+(summary_model_dbp_iptw <- summary(mod_iptw_dbp))
+(confint_model_dbp_iptw <- confint(mod_iptw_dbp))
+```
+
+### Systolic Blood Pressure Outcome
+
+```{r}
+mod_iptw_sbp <- glm(
+  formula = avg_systolic_bp ~ factor(smk_cat),
+  family = gaussian(),
+  data = new_data_ipw,
+  weights = iptw
+)
+
+(summary_model_sbp_iptw <- summary(mod_iptw_sbp))
+(confint_model_sbp_iptw <- confint(mod_iptw_sbp))
+```
+
+## Divide Propensity Scores into Five Groups
+
+Use the 20th, 40th, 60th, and 80th percentiles of the pooled propensity scores as boundaries. Children with the same score stay together, so group sizes may differ slightly. The groups are based on propensity scores, not the NHANES sampling strata.
+
+```{r}
+# Assign quintile groups without splitting tied propensity scores
+make_groups <- function(p) {
+  boundaries <- quantile(p, probs = seq(0, 1, by = 0.2), names = FALSE)
+  if (anyDuplicated(boundaries)) {
+    stop("Propensity-score quintiles have repeated boundaries; five groups cannot be formed.")
+  }
+  cut(p, breaks = boundaries, include.lowest = TRUE, labels = 1:5)
+}
+
+stratified_data <- new_data_ipw %>%
+  mutate(ps_group = make_groups(propensity))
+
+# Check score ranges and exposure counts within each group
+stratum_counts <- stratified_data %>%
+  group_by(ps_group) %>%
+  summarise(
+    n = n(),
+    n_exposed = sum(smk_cat == 1),
+    n_unexposed = sum(smk_cat == 0),
+    min_propensity = min(propensity),
+    max_propensity = max(propensity),
+    .groups = "drop"
+  ) %>%
+  mutate(sample_share = n / sum(n))
+stopifnot(nrow(stratum_counts) == 5L,
+          all(stratum_counts$n_exposed >= 2),
+          all(stratum_counts$n_unexposed >= 2))
+
+stratum_counts %>%
+  kable(digits = 3, caption = "Table 1. Exposure counts and propensity-score ranges in the five groups")
+```
+
+## Estimate Effects within Each Group
+
+Within each group, take the ordinary mean BP among exposed children minus the ordinary mean BP among unexposed children. **Do not apply IPTW inside the groups**: stratification replaces IPTW for this comparison.
+
+```{r}
+# Summarize each outcome using the same five groups
+stratum_effects <- function(d, outcome) {
+  d %>%
+    group_by(ps_group) %>%
+    summarise(
+      n = n(),
+      n_exposed = sum(smk_cat == 1),
+      n_unexposed = sum(smk_cat == 0),
+      mean_exposed = mean(.data[[outcome]][smk_cat == 1]),
+      mean_unexposed = mean(.data[[outcome]][smk_cat == 0]),
+      .groups = "drop"
+    ) %>%
+    mutate(
+      sample_share = n / sum(n),
+      effect = mean_exposed - mean_unexposed
+    )
+}
+```
+
+### Diastolic Blood Pressure Outcome
+
+```{r}
+strata_dbp <- stratum_effects(stratified_data, "avg_diastolic_bp")
+strata_dbp %>%
+  select(ps_group, n_exposed, n_unexposed, mean_exposed, mean_unexposed, effect) %>%
+  kable(digits = 2, caption = "Table 2. Diastolic BP means and exposure differences within groups (mm Hg)")
+
+# Average the differences using each group's share of all children
+(pate_strat_dbp <- sum(strata_dbp$sample_share * strata_dbp$effect))
+```
+
+### Systolic Blood Pressure Outcome
+
+```{r}
+strata_sbp <- stratum_effects(stratified_data, "avg_systolic_bp")
+strata_sbp %>%
+  select(ps_group, n_exposed, n_unexposed, mean_exposed, mean_unexposed, effect) %>%
+  kable(digits = 2, caption = "Table 3. Systolic BP means and exposure differences within groups (mm Hg)")
+
+(pate_strat_sbp <- sum(strata_sbp$sample_share * strata_sbp$effect))
+```
+
+## Check Covariate Balance within Groups
+
+Five groups can leave residual confounding. Check every category of age, sex, race/ethnicity, and poverty, rather than assuming the groups are balanced. Standardized mean differences (SMDs) use the original sample's pooled within-exposure-group standard deviation for each category indicator, held fixed across groups. The table reports the largest absolute SMD across these indicators; smaller values indicate better balance.
+
+```{r}
+# Create indicators for every category, including reference categories
+covariates <- c("RIAGENDR", "RIDAGEYR", "RIDRETH1", "poverty_cat")
+X <- do.call(cbind, lapply(covariates, function(variable) {
+  model.matrix(~ factor(nhanesdat_clean[[variable]]) - 1)
+}))
+a <- stratified_data$smk_cat
+p1 <- colMeans(X[a == 1, , drop = FALSE])
+p0 <- colMeans(X[a == 0, , drop = FALSE])
+smd_denominator <- sqrt((p1 * (1 - p1) + p0 * (1 - p0)) / 2)
+stopifnot(all(smd_denominator > 0))
+
+balance_results <- bind_rows(lapply(levels(stratified_data$ps_group), function(g) {
+  in_group <- stratified_data$ps_group == g
+  difference <- colMeans(X[in_group & a == 1, , drop = FALSE]) -
+    colMeans(X[in_group & a == 0, , drop = FALSE])
+  data.frame(
+    group = paste("Group", g),
+    max_absolute_smd = max(abs(difference / smd_denominator))
+  )
+}))
+balance_results <- bind_rows(
+  data.frame(group = "Before stratification",
+             max_absolute_smd = max(abs((p1 - p0) / smd_denominator))),
+  balance_results
+)
+balance_results %>%
+  kable(digits = 3, caption = "Table 4. Largest absolute covariate SMD before and within groups")
+```
+
+The largest within-group absolute SMD is **`r sprintf("%.3f", max(balance_results$max_absolute_smd[-1]))`**, compared with **`r sprintf("%.3f", balance_results$max_absolute_smd[1])`** before stratification. Grouping therefore does not guarantee balance in every group. Similar overall BP estimates should not be interpreted as evidence that five groups remove all measured confounding.
+
+## Bootstrap Confidence Intervals for Stratification
+
+Resample children 500 times, refit the same propensity model, reconstruct the quintile groups, and recalculate both stratified effects in every replicate. This captures variation from fitting scores and constructing groups. Stop if a replicate cannot form five groups containing both exposure levels; do not silently drop groups or failed replicates.
+
+The IPTW reference retains the paper's `confint()` procedure, which treats estimated treatment weights as fixed. Stratification uses bootstrap percentile intervals. Interval widths therefore do not provide a direct efficiency comparison. Neither analysis accounts for the NHANES complex survey design in this unweighted comparison.
+
+```{r}
+set.seed(789)
+B <- 500
+bootstrap_estimates <- matrix(NA_real_, nrow = B, ncol = 2,
+                             dimnames = list(NULL, c("Diastolic BP", "Systolic BP")))
+
+for (bs in seq_len(B)) {
+  boot_data <- nhanesdat_clean[
+    sample.int(nrow(nhanesdat_clean), replace = TRUE),
+  ]
+  boot_ps <- update(mod_pred_A, data = boot_data)
+  p <- predict(boot_ps, newdata = boot_data, type = "response")
+  if (!isTRUE(boot_ps$converged) || any(!is.finite(p) | p <= 0 | p >= 1)) {
+    stop("Invalid propensity fit in bootstrap replicate ", bs)
+  }
+  boot_data$ps_group <- make_groups(p)
+  counts <- table(boot_data$ps_group, factor(boot_data$smk_cat, levels = 0:1))
+  if (any(counts < 2)) {
+    stop("Insufficient exposure counts in bootstrap replicate ", bs)
+  }
+  dbp <- stratum_effects(boot_data, "avg_diastolic_bp")
+  sbp <- stratum_effects(boot_data, "avg_systolic_bp")
+  bootstrap_estimates[bs, ] <- c(
+    sum(dbp$sample_share * dbp$effect),
+    sum(sbp$sample_share * sbp$effect)
+  )
+}
+stopifnot(all(is.finite(bootstrap_estimates)))
+
+strat_ci <- apply(bootstrap_estimates, 2, quantile, probs = c(0.025, 0.975))
+strat_se <- apply(bootstrap_estimates, 2, sd)
+```
+
+## Compare Stratification with the Original IPTW Analysis
+
+```{r}
+# Compare methods while keeping the original propensity model and sample fixed
+comparison <- data.frame(
+  outcome = rep(c("Diastolic BP", "Systolic BP"), each = 2),
+  method = rep(c("Paper IPTW", "Five-group stratification"), 2),
+  estimate = c(coef(mod_iptw_dbp)[2], pate_strat_dbp,
+               coef(mod_iptw_sbp)[2], pate_strat_sbp),
+  standard_error = c(summary(mod_iptw_dbp)$coefficients[2, 2], strat_se[1],
+                     summary(mod_iptw_sbp)$coefficients[2, 2], strat_se[2]),
+  ci_lower = c(confint_model_dbp_iptw[2, 1], strat_ci[1, 1],
+               confint_model_sbp_iptw[2, 1], strat_ci[1, 2]),
+  ci_upper = c(confint_model_dbp_iptw[2, 2], strat_ci[2, 1],
+               confint_model_sbp_iptw[2, 2], strat_ci[2, 2])
+)
+comparison %>%
+  transmute(
+    Outcome = outcome, Method = method,
+    `Effect (mm Hg)` = sprintf("%.2f", estimate),
+    SE = sprintf("%.2f", standard_error),
+    `95% CI` = sprintf("[%.2f, %.2f]", ci_lower, ci_upper)
+  ) %>%
+  kable(caption = "Table 5. Unweighted IPTW versus five-group stratification")
+```
+
+### Numerical Interpretation
+
+```{r, results='asis', echo=FALSE}
+for (outcome_name in c("Diastolic BP", "Systolic BP")) {
+  d <- comparison %>% filter(outcome == outcome_name)
+  iptw <- d %>% filter(method == "Paper IPTW")
+  strat <- d %>% filter(method == "Five-group stratification")
+  cat(sprintf(
+    "**%s.** IPTW estimates **%.2f mm Hg** (95%% CI %.2f to %.2f). Five-group stratification estimates **%.2f mm Hg** (95%% CI %.2f to %.2f), a change of **%+.2f mm Hg**. %s\n\n",
+    outcome_name, iptw$estimate, iptw$ci_lower, iptw$ci_upper,
+    strat$estimate, strat$ci_lower, strat$ci_upper,
+    strat$estimate - iptw$estimate,
+    if (strat$ci_lower <= 0 && strat$ci_upper >= 0) {
+      "The stratification interval includes zero and allows effects in both directions; it does not establish a zero effect."
+    } else {
+      "The stratification interval excludes zero under this specification; a causal interpretation still requires the stated assumptions."
+    }
+  ))
+}
+```
+
+Differences arise because IPTW uses each child's estimated exposure probability continuously, whereas stratification treats children within a propensity-score range as comparable. Five broad groups can retain differences in measured covariates, as the balance table shows. A causal interpretation still requires consistency, positivity, and no unmeasured confounding given the paper's covariates. An observational comparison within estimated groups is not a randomized experiment.
+
+## Sources
+
+- Supplied Burgos-Ochoa and Clouth code: **Inverse Probability of Treatment Weighting without Survey Weights**, also implemented in `02_causal_analysis_replication.qmd`.
+- [Authors' code repository](https://github.com/LizBurgosOchoa/SurveyCausalInference).

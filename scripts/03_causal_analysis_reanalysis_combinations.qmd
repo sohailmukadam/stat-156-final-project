@@ -1,0 +1,464 @@
+---
+title: "03_causal_analysis_reanalysis"
+format: html
+editor: visual
+---
+
+## Re-analysis question and methods
+
+We use the same NHANES data to estimate how household smoking exposure affects diastolic and systolic blood pressure in children aged 8–11. Effects are measured in mm Hg: mean blood pressure under exposure minus mean blood pressure without exposure. We compare **48 combinations** of the choices below.
+
+| Choice | Options |
+|----|----|
+| Propensity specification | Paper logistic; logistic with sex × age and sex × poverty interactions |
+| Survey weighting | Without; with NHANES MEC weights, strata, and PSUs |
+| Weight trimming | None; cap IPTW at its sample 99th percentile |
+| Outcome | Diastolic; systolic blood pressure |
+| Estimator | Paper IPTW; linear AIPW; simple tree AIPW |
+
+These choices give **2 × 2 × 2 × 2 × 3 = 48 estimates**. We use the paper's covariates, logistic propensity model, linear IPTW regression, survey design, and confidence intervals. We then add interactions, weight trimming, and AIPW. The tree uses fixed settings. For AIPW confidence intervals, we follow the paper's bootstrap approach for g-computation and TMLE.
+
+### Why the class methods apply
+
+Household smoking is not randomized. Age, sex, race/ethnicity, and poverty may affect both smoking exposure and blood pressure. IPTW adjusts for these measured confounders by weighting children based on their estimated exposure probabilities. AIPW adds predictions of blood pressure under exposure and no exposure. We compare a linear model with a shallow regression tree for these predictions.
+
+Without trimming, the AIPW estimate is
+
+\[ \widehat\tau=\frac{\sum_i s_i\left[\widehat m_1(X_i)-\widehat m_0(X_i)
++\frac{A_i(Y_i-\widehat m_1(X_i))}{\widehat e(X_i)}
+-\frac{(1-A_i)(Y_i-\widehat m_0(X_i))}{1-\widehat e(X_i)}\right]}{\sum_i s_i}, \]
+
+Here, $s_i=1$ without survey weighting and $s_i=\mathrm{WTMECPRP}_i$ with it. The unweighted analysis describes the sample; survey weights let us estimate the effect for the population it represents. A causal interpretation requires consistency, no unmeasured confounding given the covariates, and positivity. Untrimmed AIPW is doubly robust: under these assumptions and suitable estimation conditions, it can be consistent if either the propensity model or the outcome model is correct.
+
+The interaction model allows the relationship between exposure and age or poverty to differ by sex. Trimming caps large IPTW weights, which can improve stability but may add bias or worsen balance. For AIPW, we cap the weights in the residual correction. After capping, a correct propensity model alone no longer guarantees consistency.
+
+## Packages
+
+```{r}
+# Load required packages
+library(dplyr)   # Data manipulation
+library(tidyr)   # Reshape comparison tables
+library(survey)  # Survey-weighted analysis
+library(rpart)   # Shallow regression tree
+library(ggplot2) # Figures
+library(knitr)   # Formatted tables
+```
+
+## Load Clean Data
+
+```{r}
+# Use the same cleaned dataset as the replication file
+nhanesdat_clean <- readRDS("../data/nhanes_clean.rds")
+set.seed(234)
+```
+
+## Define Analysis Parameters and Models
+
+```{r}
+# Set bootstrap replications and the IPTW trimming threshold
+B <- 500
+trim_quantile <- 0.99
+
+# Compare the paper's propensity model with a model adding interactions
+propensity_formulas <- list(
+  "Paper logistic" = factor(smk_cat) ~ factor(RIAGENDR) + factor(RIDAGEYR) +
+    factor(RIDRETH1) + factor(poverty_cat),
+  "Interaction logistic" = factor(smk_cat) ~ factor(RIAGENDR) * factor(RIDAGEYR) +
+    factor(RIDRETH1) + factor(RIAGENDR) * factor(poverty_cat)
+)
+
+# Define both outcomes and the columns identifying each combination
+outcomes <- c(
+  "Diastolic BP" = "avg_diastolic_bp",
+  "Systolic BP" = "avg_systolic_bp"
+)
+keys <- c("propensity_model", "survey_weighting", "trimming", "outcome", "estimator")
+```
+
+## Define the Analysis Function
+
+### Propensity Scores, Outcome Models, and Treatment Effects
+
+The function below fits the models on the original data and on each bootstrap sample. Survey-weighted estimates use `svyglm`. Bootstrap refits use weighted `glm` to obtain the same regression coefficients without calculating model standard errors each time.
+
+```{r}
+analyze <- function(d, survey_weighted, bootstrap = FALSE) {
+  d$analysis_weight <- if (survey_weighted) d$WTMECPRP else 1
+  if (survey_weighted && !bootstrap) {
+    nhanesDesign <- svydesign(
+      id = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~WTMECPRP,
+      nest = TRUE, data = d
+    )
+  }
+  exposed <- transform(d, smk_cat = 1)
+  unexposed <- transform(d, smk_cat = 0)
+  rows <- list()
+
+  #--------------------------------------------------
+  # Step 1. Estimate Propensity Scores
+  #--------------------------------------------------
+  for (ps_name in names(propensity_formulas)) {
+    if (survey_weighted && !bootstrap) {
+      mod_pred_A <- svyglm(propensity_formulas[[ps_name]],
+                          family = quasibinomial(), design = nhanesDesign)
+    } else {
+      mod_pred_A <- glm(propensity_formulas[[ps_name]], family = quasibinomial(),
+                       data = d, weights = analysis_weight / mean(analysis_weight))
+    }
+    p <- as.numeric(predict(mod_pred_A, newdata = d, type = "response"))
+    if (!isTRUE(mod_pred_A$converged) || any(!is.finite(p) | p <= 0 | p >= 1)) {
+      stop("Check propensity convergence and overlap: ", ps_name)
+    }
+    raw_iptw <- d$smk_cat / p + (1 - d$smk_cat) / (1 - p)
+
+    #--------------------------------------------------
+    # Step 2. Fit Linear and Tree Outcome Models
+    #--------------------------------------------------
+    for (outcome_name in names(outcomes)) {
+      outcome <- outcomes[[outcome_name]]
+      outcome_formula <- reformulate(
+        c("factor(smk_cat)", "factor(RIAGENDR)", "factor(RIDAGEYR)",
+          "factor(RIDRETH1)", "factor(poverty_cat)"), response = outcome
+      )
+      if (survey_weighted && !bootstrap) {
+        mod_linear <- svyglm(outcome_formula, family = gaussian(), design = nhanesDesign)
+      } else {
+        mod_linear <- glm(outcome_formula, family = gaussian(), data = d,
+                          weights = analysis_weight / mean(analysis_weight))
+      }
+      mod_tree <- rpart(
+        outcome_formula, data = d, weights = analysis_weight, method = "anova",
+        control = rpart.control(maxdepth = 3, minbucket = 30, cp = 0.01, xval = 0)
+      )
+      m1 <- as.numeric(predict(mod_linear, exposed, type = "response"))
+      m0 <- as.numeric(predict(mod_linear, unexposed, type = "response"))
+      t1 <- as.numeric(predict(mod_tree, exposed))
+      t0 <- as.numeric(predict(mod_tree, unexposed))
+      a <- d$smk_cat
+      y <- d[[outcome]]
+
+      for (trimmed in c(FALSE, TRUE)) {
+        d$iptw <- if (trimmed) {
+          pmin(raw_iptw, quantile(raw_iptw, trim_quantile, names = FALSE))
+        } else raw_iptw
+        final_weight <- d$analysis_weight * d$iptw
+
+        #--------------------------------------------------
+        # Step 3. Estimate the IPTW Effect
+        #--------------------------------------------------
+        model_se <- ci_lower <- ci_upper <- NA_real_
+        if (!bootstrap) {
+          iptw_formula <- reformulate("factor(smk_cat)", response = outcome)
+          if (survey_weighted) {
+            nhanesDesign_iptw <- svydesign(
+              id = ~SDMVPSU, strata = ~SDMVSTRA, weights = ~WTMECPRP * iptw,
+              nest = TRUE, data = d
+            )
+            mod_iptw <- svyglm(iptw_formula, design = nhanesDesign_iptw)
+          } else {
+            mod_iptw <- glm(iptw_formula, family = gaussian(), data = d, weights = iptw)
+          }
+          iptw <- unname(coef(mod_iptw)[2])
+          model_se <- sqrt(vcov(mod_iptw)[2, 2])
+          ci <- confint(mod_iptw)[2, ]
+          ci_lower <- unname(ci[1])
+          ci_upper <- unname(ci[2])
+        } else {
+          # Same coefficient, without fitting an unnecessary bootstrap regression.
+          iptw <- weighted.mean(y[a == 1], final_weight[a == 1]) -
+            weighted.mean(y[a == 0], final_weight[a == 0])
+        }
+
+        #--------------------------------------------------
+        # Step 4. Estimate Linear and Tree AIPW Effects
+        #--------------------------------------------------
+        linear_aipw <- weighted.mean(
+          m1 - m0 + d$iptw * (a * (y - m1) - (1 - a) * (y - m0)), d$analysis_weight
+        )
+        tree_aipw <- weighted.mean(
+          t1 - t0 + d$iptw * (a * (y - t1) - (1 - a) * (y - t0)), d$analysis_weight
+        )
+        rows[[length(rows) + 1]] <- data.frame(
+          propensity_model = ps_name,
+          survey_weighting = if (survey_weighted) "On" else "Off",
+          trimming = if (trimmed) "99th-percentile cap" else "None",
+          outcome = outcome_name,
+          estimator = c("Paper IPTW", "Linear AIPW", "Tree AIPW"),
+          estimate = c(iptw, linear_aipw, tree_aipw),
+          model_se = c(model_se, NA, NA),
+          model_lower = c(ci_lower, NA, NA), model_upper = c(ci_upper, NA, NA),
+          ess = sum(final_weight)^2 / sum(final_weight^2),
+          n_capped = sum(d$iptw < raw_iptw)
+        )
+      }
+    }
+  }
+  bind_rows(rows)
+}
+
+```
+
+## Estimate Treatment Effects
+
+### Without Survey Weights
+
+```{r}
+# Fit the 24 combinations describing the analytic sample
+point_estimates_unweighted <- analyze(nhanesdat_clean, FALSE)
+```
+
+### With Survey Weights
+
+```{r}
+# Fit the 24 combinations using NHANES MEC weights, strata, and PSUs
+point_estimates_survey <- analyze(nhanesdat_clean, TRUE)
+```
+
+### Combine Both Analyses
+
+```{r}
+point_estimates <- bind_rows(point_estimates_unweighted, point_estimates_survey)
+stopifnot(nrow(point_estimates) == 48L,
+          nrow(distinct(point_estimates, across(all_of(keys)))) == 48L,
+          all(is.finite(point_estimates$estimate)))
+```
+
+## Bootstrap Confidence Intervals
+
+### Resample Children and Refit the Models
+
+For IPTW, we use the outcome model's standard errors and `confint()` intervals, following the authors' code. These calculations treat the estimated IPTW weights as fixed. We use this procedure for both propensity models, with and without trimming.
+
+For AIPW, we resample children with replacement **500 times**. Each sample refits the propensity and outcome models and recalculates the trimming cutoff. The standard deviation of the estimates gives the bootstrap standard error; the 2.5th and 97.5th percentiles give the confidence interval. We also save bootstrap standard errors for IPTW. The supplied code uses 1,000 replications for g-computation and 10,000 for TMLE; we use 500 to reduce runtime.
+
+We use percentile bootstrap intervals for AIPW, drawing on the paper's use of bootstrap inference. The TMLE package uses a targeted bootstrap, so this AIPW bootstrap is not identical to the TMLE procedure. Resampling individual children does not fully account for NHANES clustering and stratification. The tree is fitted and evaluated on the same data, so its intervals also need caution. IPTW and AIPW use different interval calculations, which matters when comparing their widths.
+
+```{r}
+set.seed(789)
+bootstrap_results <- bind_rows(lapply(seq_len(B), function(b) {
+  if (b %% 100 == 0) message("Bootstrap replicate ", b, " / ", B)
+  boot_data <- nhanesdat_clean[sample.int(nrow(nhanesdat_clean), replace = TRUE), ]
+  bind_rows(analyze(boot_data, FALSE, TRUE), analyze(boot_data, TRUE, TRUE)) %>%
+    mutate(replicate = b)
+}))
+stopifnot(nrow(bootstrap_results) == 48L * B,
+          all(is.finite(bootstrap_results$estimate)))
+
+```
+
+### Calculate Standard Errors and Percentile Intervals
+
+```{r}
+bootstrap_summary <- bootstrap_results %>%
+  group_by(across(all_of(keys))) %>%
+  summarise(bootstrap_se = sd(estimate),
+            bootstrap_lower = quantile(estimate, 0.025),
+            bootstrap_upper = quantile(estimate, 0.975), .groups = "drop")
+results <- point_estimates %>%
+  left_join(bootstrap_summary, by = keys) %>%
+  mutate(
+    standard_error = if_else(estimator == "Paper IPTW", model_se, bootstrap_se),
+    ci_lower = if_else(estimator == "Paper IPTW", model_lower, bootstrap_lower),
+    ci_upper = if_else(estimator == "Paper IPTW", model_upper, bootstrap_upper),
+    ci_method = if_else(estimator == "Paper IPTW", "Paper model interval", "Bootstrap percentile")
+  ) %>%
+  select(all_of(keys), estimate, standard_error, ci_lower, ci_upper,
+         bootstrap_se, ci_method, ess, n_capped) %>%
+  arrange(outcome, survey_weighting, propensity_model, trimming, estimator)
+stopifnot(nrow(results) == 48L, all(is.finite(results$standard_error)))
+```
+
+## Main Results: Compare IPTW and AIPW
+
+Hold the propensity model, survey weighting, and trimming fixed to isolate the change in estimator. Table 1 uses the paper's logistic propensity model, NHANES survey weights, and no trimming. The six estimates compare the paper's IPTW method with linear and tree AIPW for both blood-pressure outcomes.
+
+```{r}
+# Keep the main comparison small: three methods for each outcome
+main_results <- results %>%
+  filter(propensity_model == "Paper logistic", survey_weighting == "On",
+         trimming == "None") %>%
+  mutate(estimator = factor(
+    estimator, levels = c("Paper IPTW", "Linear AIPW", "Tree AIPW")
+  )) %>%
+  arrange(outcome, estimator)
+
+main_results %>%
+  transmute(
+    Outcome = outcome, Method = estimator,
+    `Effect (mm Hg)` = sprintf("%.2f", estimate),
+    `95% CI` = sprintf("[%.2f, %.2f]", ci_lower, ci_upper)
+  ) %>%
+  kable(caption = "Table 1. Survey-weighted effects with the paper propensity model and no trimming")
+```
+
+IPTW intervals use the paper's outcome-model procedure; AIPW intervals use bootstrap percentiles. Differences in interval width therefore do not establish that one estimator is more efficient.
+
+### Estimated Effects and 95% Confidence Intervals
+
+```{r}
+#| fig-width: 8
+#| fig-height: 4
+#| fig-cap: "Figure 1. The same six estimates as Table 1. Positive values indicate higher blood pressure under household smoking exposure."
+# Plot the main comparison rather than all 48 combinations
+ggplot(main_results, aes(estimate, estimator)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey60") +
+  geom_errorbar(aes(xmin = ci_lower, xmax = ci_upper),
+                orientation = "y", width = 0.15) +
+  geom_point(size = 2.5, color = "#2166AC") +
+  facet_wrap(~ outcome, nrow = 1) +
+  scale_y_discrete(limits = rev(levels(main_results$estimator))) +
+  labs(x = "Exposure effect (mm Hg), with 95% CI", y = NULL) +
+  theme_minimal(base_size = 12)
+```
+
+### Diastolic Blood Pressure Interpretation
+
+```{r, results='asis', echo=FALSE}
+# Write the interpretation from the current estimates, so numbers stay in sync
+format_effect <- function(x) {
+  sprintf("**%.2f mm Hg (95%% CI %.2f to %.2f)**",
+          x$estimate, x$ci_lower, x$ci_upper)
+}
+interpret_outcome <- function(outcome_name) {
+  d <- main_results %>% filter(outcome == outcome_name)
+  iptw <- d %>% filter(estimator == "Paper IPTW")
+  linear <- d %>% filter(estimator == "Linear AIPW")
+  tree <- d %>% filter(estimator == "Tree AIPW")
+  cat(sprintf(
+    "The survey-weighted IPTW estimate is %s. Adding the linear outcome model through AIPW gives %s, a change of **%+.2f mm Hg** relative to IPTW. Tree AIPW gives %s, a change of **%+.2f mm Hg** relative to linear AIPW.\n\n",
+    format_effect(iptw), format_effect(linear), linear$estimate - iptw$estimate,
+    format_effect(tree), tree$estimate - linear$estimate
+  ))
+  if (all(d$ci_lower <= 0 & d$ci_upper >= 0)) {
+    cat("All three intervals include zero and allow effects in both directions. The changes in point estimates are small relative to the uncertainty. Adding outcome adjustment does not provide clear evidence of an exposure effect. This does not establish that the effect is zero.\n\n")
+  } else {
+    cat("Read the intervals alongside the point estimates: an interval excluding zero indicates a directional association under that specification, subject to the causal assumptions. Compare its limits with the other methods before claiming a consistent result.\n\n")
+  }
+}
+interpret_outcome("Diastolic BP")
+```
+
+### Systolic Blood Pressure Interpretation
+
+```{r, results='asis', echo=FALSE}
+interpret_outcome("Systolic BP")
+```
+
+The IPTW rows reproduce the supplied authors' survey-IPTW specification. Their agreement with the published supplementary table has not been independently verified. AIPW adds an outcome model and a residual correction while using the same propensity scores. Close estimates indicate limited sensitivity to that addition for these data; they do not verify the absence of unmeasured confounding.
+
+## Sensitivity Analysis: Change One Choice at a Time
+
+Table 2 starts from **survey-weighted, untrimmed linear AIPW with the paper propensity model**. Each row changes just one choice. Entries are changes in the estimated effect, in mm Hg, rather than treatment effects or significance tests. A positive entry means the modified estimate is higher than the reference.
+
+```{r}
+# Define one reference for interpreting each sensitivity comparison
+reference <- results %>%
+  filter(propensity_model == "Paper logistic", survey_weighting == "On",
+         trimming == "None", estimator == "Linear AIPW") %>%
+  select(outcome, reference_estimate = estimate)
+
+sensitivity <- bind_rows(
+  results %>% filter(propensity_model == "Interaction logistic",
+                     survey_weighting == "On", trimming == "None",
+                     estimator == "Linear AIPW") %>%
+    mutate(change = "Add propensity interactions"),
+  results %>% filter(propensity_model == "Paper logistic",
+                     survey_weighting == "On", trimming != "None",
+                     estimator == "Linear AIPW") %>%
+    mutate(change = "Cap IPTW at the 99th percentile"),
+  results %>% filter(propensity_model == "Paper logistic",
+                     survey_weighting == "Off", trimming == "None",
+                     estimator == "Linear AIPW") %>%
+    mutate(change = "Remove survey weighting"),
+  results %>% filter(propensity_model == "Paper logistic",
+                     survey_weighting == "On", trimming == "None",
+                     estimator == "Tree AIPW") %>%
+    mutate(change = "Replace linear outcome model with tree")
+) %>%
+  left_join(reference, by = "outcome") %>%
+  mutate(difference = estimate - reference_estimate)
+
+sensitivity %>%
+  select(Change = change, outcome, difference) %>%
+  pivot_wider(names_from = outcome, values_from = difference) %>%
+  kable(digits = 3, caption = "Table 2. Change from the reference linear AIPW estimate (mm Hg)")
+```
+
+### Interpret the Numerical Changes
+
+```{r, results='asis', echo=FALSE}
+# Report each numerical change with its direction and modeling explanation
+explanations <- c(
+  "Add propensity interactions" = "Interactions change the estimated exposure probabilities and the AIPW residual correction. More flexibility alone does not establish better balance or less bias.",
+  "Cap IPTW at the 99th percentile" = "Capping reduces the influence of large residual weights. It can improve stability but changes the correction and removes the usual propensity-model guarantee of double robustness.",
+  "Remove survey weighting" = "Removing MEC weights changes both model fitting and averaging. It also changes the target from the represented population to the analytic sample, so the difference is not solely a modeling comparison.",
+  "Replace linear outcome model with tree" = "The shallow tree allows nonlinear patterns and interactions. This comparison assesses sensitivity to outcome modeling while holding the propensity scores fixed."
+)
+for (choice in names(explanations)) {
+  d <- sensitivity %>% filter(change == choice)
+  dbp <- d$difference[d$outcome == "Diastolic BP"]
+  sbp <- d$difference[d$outcome == "Systolic BP"]
+  cat(sprintf("**%s.** The change is **%+.3f mm Hg for diastolic BP** and **%+.3f mm Hg for systolic BP**. %s\n\n",
+              choice, dbp, sbp, explanations[[choice]]))
+}
+```
+
+### Check the Full Set of 48 Estimates
+
+```{r, results='asis', echo=FALSE}
+for (outcome_name in names(outcomes)) {
+  d <- results %>% filter(outcome == outcome_name, survey_weighting == "On")
+  cat(sprintf("For **%s**, the 12 survey-weighted estimates range from **%.2f to %.2f mm Hg**; **%d of 12** intervals include zero.\n\n",
+              tolower(outcome_name), min(d$estimate), max(d$estimate),
+              sum(d$ci_lower <= 0 & d$ci_upper >= 0)))
+}
+cat(sprintf("Across all settings, **%d of 48** intervals include zero. These specifications use the same children and are sensitivity checks, not 48 independent replications.\n\n",
+            sum(results$ci_lower <= 0 & results$ci_upper >= 0)))
+```
+
+## Limitations of the Re-analysis
+
+A causal interpretation depends on consistency, positivity, and no unmeasured confounding given age, sex, race/ethnicity, and poverty. Similar results across the fitted models cannot test those assumptions or rule out errors in reported smoking exposure.
+
+The bootstrap resamples individual children and does not fully account for NHANES clustering and stratification. The tree is fitted and evaluated on the same data without cross-fitting. These features limit the interpretation of AIPW intervals. The main IPTW comparison uses design-based intervals, treating estimated treatment weights as fixed.
+
+## Appendix: All 48 Combinations
+
+The main analysis above selects a clear reference; all 48 estimates remain available below. Each outcome has 24 combinations. The interval column combines the lower and upper limits to keep the tables narrow.
+
+```{r, results='asis'}
+for (outcome_name in names(outcomes)) {
+  print(results %>% filter(outcome == outcome_name) %>%
+    transmute(
+      Propensity = sub(" logistic", "", propensity_model),
+      Survey = survey_weighting,
+      Trimming = if_else(trimming == "None", "None", "99% cap"),
+      Method = estimator,
+      Effect = sprintf("%.3f", estimate),
+      `95% CI` = sprintf("[%.3f, %.3f]", ci_lower, ci_upper),
+      `CI method` = ci_method
+    ) %>%
+    kable(caption = paste(outcome_name, ": all 24 combinations")))
+  cat("\n\n")
+}
+```
+
+## Appendix: Weight Diagnostics
+
+```{r}
+results %>%
+  distinct(propensity_model, survey_weighting, trimming, ess, n_capped) %>%
+  arrange(survey_weighting, propensity_model, trimming) %>%
+  transmute(
+    Propensity = propensity_model, Survey = survey_weighting,
+    Trimming = trimming, ESS = ess, `Number capped` = n_capped
+  ) %>%
+  kable(digits = 1, caption = "Effective sample size and number of capped weights")
+```
+
+Effective sample size is $(\sum_i w_i)^2/\sum_i w_i^2$, using the final MEC × IPTW weights for survey analyses and IPTW alone otherwise. It describes weight concentration, not the survey design's effective sample size or measured covariate balance. Capping keeps all children in the analysis.
+
+## Sources
+
+- Burgos-Ochoa and Clouth, [Causal Inference and Survey Data in Paediatric Epidemiology](https://doi.org/10.1111/ppe.70042), with the supplied authors' IPTW code as the replication reference.
+- [Authors' code repository](https://github.com/LizBurgosOchoa/SurveyCausalInference).

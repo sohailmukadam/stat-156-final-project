@@ -291,7 +291,7 @@ The main lesson is that the target population, confounding adjustment, and stati
 
 \section{Software}\label{sec5}
 
-Analyses were run in R 4.6.0 using \texttt{survey} 4.5, \texttt{rpart} 4.1.27, \texttt{dplyr} 1.2.1, \texttt{tidyr} 1.3.2, and \texttt{ggplot2} 4.0.4. The project repository is \url{https://github.com/sohailmukadam/stat-156-final-project}. The cleaning code is in \path{scripts/01_load_clean_data.qmd}, the supplied replication is in \path{scripts/02_causal_analysis.qmd}, and the 48-specification analysis is in \path{scripts/05_causal_analysis_simple.qmd}. The appendices include the cleaning and re-analysis code, and the accompanying files include all 48 results.
+Analyses were run in R 4.6.0 using \texttt{survey} 4.5, \texttt{rpart} 4.1.27, \texttt{dplyr} 1.2.1, \texttt{tidyr} 1.3.2, and \texttt{ggplot2} 4.0.4. The project repository is \url{https://github.com/sohailmukadam/stat-156-final-project}. The cleaning code is in \path{scripts/01_load_clean_data.qmd}, the supplied replication is in \path{scripts/02_causal_analysis.qmd}, and the 48-specification analysis is in \path{scripts/03_causal_analysis_reanalysis.qmd}. The appendices include the cleaning and re-analysis code, and the accompanying files include all 48 results.
 
 
 \section{Supplementary Material}\label{sec6}
@@ -386,7 +386,7 @@ Main & On & None & Tree AIPW & -0.38 & 0.80 & [-1.97, 1.05] \\
 The following code is extracted from the first three R chunks of \texttt{05\_causal\_analysis\_simple.qmd}, which calculate the full grid and intervals. Run \texttt{Rscript ../report/analysis\_48.R} from the project's \texttt{scripts} directory after creating \texttt{data/nhanes\_clean.rds}. It saves the results as CSV and RDS files. The original Quarto file contains additional plotting and comparison commands. Bootstrap fits use weighted \texttt{glm} for point estimates rather than recomputing survey-model standard errors; the estimating equations for the regression coefficients are unchanged.
 \begin{lstlisting}
 # Run from the scripts directory: Rscript ../report/analysis_48.R
-# Extracted from scripts/05_causal_analysis_simple.qmd; no estimator changes.
+# Extracted from scripts/03_causal_analysis_reanalysis.qmd; no estimator changes.
 library(dplyr)
 library(tidyr)
 library(survey)

@@ -1,5 +1,5 @@
 # Run from the scripts directory: Rscript ../report/analysis_48.R
-# Extracted from scripts/05_causal_analysis_simple.qmd; no estimator changes.
+# Extracted from scripts/03_causal_analysis_reanalysis.qmd; no estimator changes.
 library(dplyr)
 library(tidyr)
 library(survey)

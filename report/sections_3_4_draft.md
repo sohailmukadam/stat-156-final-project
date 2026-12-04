@@ -363,7 +363,7 @@ This reproduces the patterns in the paper's Figure 2.
 
 ## 4.4 Robustness checks
 
-The paper reports no formal robustness analysis beyond comparing estimators, so we add our own (`03_causal_analysis_aipw.qmd`, `04_figures.qmd`).
+The paper reports no formal robustness analysis beyond comparing estimators, so we add our own (`scripts/archive/03_causal_analysis_aipw.qmd`, `04_figures.qmd`).
 
 **Table 3. Robustness of the PATE estimates (mm Hg).**
 
@@ -376,7 +376,7 @@ The paper reports no formal robustness analysis beyond comparing estimators, so 
 | Survey-weighted g-computation with an $A \times$ poverty interaction | 0.83 (interaction $p = 0.10$) | −0.19 (interaction $p = 0.80$) | Effect modification by income |
 | E-value for the AIPW point estimate | 1.34 | 1.25 | Strength of unmeasured confounding needed to explain the estimate away |
 
-[**TODO:** if you report the gradient-boosting propensity rows from `03_causal_analysis_aipw.qmd`, paste them from your knitted output. `xgboost` was not installed where I checked the numbers.]
+[**TODO:** if you report the gradient-boosting propensity rows from `scripts/archive/03_causal_analysis_aipw.qmd`, paste them from your knitted output. `xgboost` was not installed where I checked the numbers.]
 
 ![Figure 4.3. Robustness checks.](figures/fig4_3_robustness.png)
 

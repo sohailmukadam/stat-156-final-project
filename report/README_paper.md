@@ -8,7 +8,7 @@ The contribution statement identifies both coauthors without inventing a divisio
 
 ## Results and scope
 
-All results in the paper use the current `scripts/05_causal_analysis_simple.qmd` specifications and 500 bootstrap draws. No original analysis files were modified. The numerical replication is of the supplied IPTW code and reference regressions; exact agreement with published supplementary Table S3 has not been verified. The paper states this explicitly. It does not claim to replicate every original g-computation or TMLE interval.
+All results in the paper use the current `scripts/03_causal_analysis_reanalysis.qmd` specifications and 500 bootstrap draws. No original analysis files were modified. The numerical replication is of the supplied IPTW code and reference regressions; exact agreement with published supplementary Table S3 has not been verified. The paper states this explicitly. It does not claim to replicate every original g-computation or TMLE interval.
 
 The complete results are in `results_48.csv` and `results_48.rds`. The 24,000 bootstrap estimates are in `bootstrap_48.rds`. Session details are in `session_info.txt`. The independent table/figure builders are included as R scripts.
 

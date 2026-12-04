@@ -18,7 +18,7 @@ library(ggplot2)
 library(knitr)
 library(survey)
 
-nhanesdat_clean <- readRDS("../data/nhanes_clean.rds")
+nhanesdat_clean <- readRDS("../../data/nhanes_clean.rds")
 set.seed(234)
 ```
 
