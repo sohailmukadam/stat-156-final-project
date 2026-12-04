@@ -1,0 +1,213 @@
+\section{Reanalysis}
+\label{sec:reanalysis}
+
+\subsection{Motivation and estimand}
+
+We re-analyze the effect of living with at least one household smoker on systolic and diastolic blood pressure among the same 1,009 children used in the replication. The estimand is the average treatment effect,
+\begin{equation}
+\tau=E\{Y(1)-Y(0)\},
+\end{equation}
+measured in mm Hg. Positive estimates indicate higher average blood pressure under household smoking exposure. Unweighted estimates average over the analytic sample, whereas survey-weighted estimates aim to represent the population covered by NHANES.
+
+Household smoking is not randomized. Age, sex, race/ethnicity, and poverty may affect both exposure and children's blood pressure, making confounding adjustment necessary. We extend the paper's IPTW analysis in two ways. First, we compare IPTW with augmented inverse probability weighting (AIPW) across alternative propensity models, outcome models, survey weighting, and weight capping. Second, we compare the original unweighted IPTW specification with five-group propensity-score stratification, holding the sample and propensity model fixed.
+
+AIPW combines propensity weighting with an outcome regression. Under consistency, positivity, conditional exchangeability, and suitable estimation conditions, untrimmed AIPW is doubly robust: it can consistently estimate the effect if either the propensity model or the outcome mean model is correct. Stratification instead compares children with similar estimated exposure probabilities. Both methods are appropriate for measured confounding, but neither addresses omitted confounders or exposure measurement error. Grouping also requires checking whether the resulting groups are sufficiently balanced.
+
+\subsection{The 48 specifications}
+
+The first reanalysis varies five choices while holding the sample, exposure definition, outcomes, and adjustment variables fixed. This produces $2\times2\times2\times2\times3=48$ estimates, with 24 specifications per outcome (Table~\ref{tab:reanalysis-grid}).
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Analysis choices defining the 48 specifications.}
+\label{tab:reanalysis-grid}
+\begin{tabular}{@{}lp{0.69\linewidth}@{}}
+\toprule
+Choice & Specifications \\
+\midrule
+Propensity model & Paper main-effects logistic model; model adding sex-by-age and sex-by-poverty interactions \\
+Survey weighting & Off; on using NHANES MEC weights, strata, and PSUs \\
+Treatment-weight capping & None; upper cap at the sample 99th percentile \\
+Outcome & Diastolic blood pressure; systolic blood pressure \\
+Estimator & Paper IPTW; linear AIPW; regression-tree AIPW \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Both propensity models represent sex, age, race/ethnicity, and poverty category as factors. The interaction model retains the same adjustment set but allows the associations of age and poverty with household smoking to differ by sex. Thus, this comparison changes the propensity specification without introducing new covariates.
+
+For child $i$, the observed-treatment weight is
+\begin{equation}
+u_i=\frac{A_i}{\widehat e(X_i)}+
+\frac{1-A_i}{1-\widehat e(X_i)}.
+\end{equation}
+The capped version is $u_i^c=\min(u_i,c_{.99})$, where $c_{.99}$ is calculated separately within each propensity and survey-weighting specification. No observations are deleted, and capping occurs before multiplication by survey weights. Eleven children have weights above the applicable cutoff in each specification.
+
+When survey weighting is on, the propensity and outcome models incorporate the MEC examination weight. The IPTW regression uses the combined weight $w_i=s_i u_i$, or its capped counterpart, and accounts for NHANES strata and nested PSUs. Without survey weighting, $s_i=1$. This distinction separates adjustment for unequal survey representation from adjustment for measured confounding.
+
+\subsection{IPTW and AIPW estimators}
+
+The paper IPTW estimate is the exposure coefficient in an exposure-only weighted linear regression. We retain the supplied code's model standard errors and confidence intervals, which treat the estimated treatment weights as fixed.
+
+For AIPW, let $\widehat m_a(X_i)$ denote predicted blood pressure if child $i$'s household exposure were set to $a$. The untrimmed estimator is
+\begin{align}
+\widehat\tau_{\mathrm{AIPW}}
+=\frac{1}{\sum_i s_i}\sum_i s_i\bigg[
+&\widehat m_1(X_i)-\widehat m_0(X_i)
++\frac{A_i\{Y_i-\widehat m_1(X_i)\}}{\widehat e(X_i)}
+\nonumber\\
+&-\frac{(1-A_i)\{Y_i-\widehat m_0(X_i)\}}{1-\widehat e(X_i)}
+\bigg],
+\label{eq:aipw}
+\end{align}
+where $s_i$ equals one without survey weighting and the MEC weight otherwise. The first component averages predicted exposure effects; the remaining components correct those predictions using observed residuals and propensity scores.
+
+Linear AIPW uses an outcome regression containing exposure, sex, age, race/ethnicity, and poverty as main effects, with all adjustment variables categorical. Tree AIPW uses the same variables in an \texttt{rpart} regression tree with maximum depth 3, minimum terminal-node size 30, complexity parameter 0.01, and no internal cross-validation. This allows some nonlinear relationships and interactions without changing the adjustment set.
+
+For capped AIPW, $u_i^c$ replaces $u_i$ in the observed-residual correction. Capping can reduce the influence of unusually large weights, but it changes the estimating equation. A correct propensity model alone therefore no longer supplies the usual double-robustness guarantee. We interpret capping as a sensitivity analysis rather than an automatic improvement.
+
+\subsection{Bootstrap confidence intervals}
+
+AIPW uncertainty is estimated using 500 nonparametric bootstrap samples with seed 789. Each sample draws 1,009 children with replacement, refits the propensity and outcome models, recalculates the capping threshold, and recomputes the estimates. The bootstrap standard error is the standard deviation of these estimates; percentile intervals use their empirical 2.5th and 97.5th percentiles. For computational efficiency, survey-weighted nuisance regressions in bootstrap samples use weighted generalized linear models with the same coefficient estimating equations as the original survey regressions.
+
+The stratification analysis below also uses 500 child-level bootstrap samples, refitting the propensity model and reconstructing the groups in each replicate. These are ordinary resampling procedures, distinct from the targeted bootstrap used by the paper's TMLE implementation. Neither bootstrap resamples NHANES PSUs within sampling strata, so the intervals do not fully account for the complex survey design. IPTW retains a different interval procedure; interval widths should therefore not be interpreted as a direct comparison of estimator efficiency.
+
+\subsection{Main AIPW comparison}
+
+Table~\ref{tab:reanalysis-main} compares IPTW with linear and tree AIPW while holding the paper propensity model and absence of capping fixed. With survey weighting, IPTW estimates a DBP effect of 0.69 mm Hg, compared with 0.57 for linear AIPW and 0.72 for tree AIPW. For SBP, the estimates are $-0.25$, $-0.40$, and $-0.38$ mm Hg. Based on unrounded values, adding the linear outcome model changes DBP by $-0.13$ and SBP by $-0.16$ mm Hg. Replacing it with the tree changes the AIPW estimates by $+0.16$ and $+0.02$ mm Hg.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{IPTW and AIPW estimates using the paper propensity model without capping. Effects and interval endpoints are in mm Hg. IPTW uses the supplied regression-model intervals; AIPW uses 500-draw percentile-bootstrap intervals.}
+\label{tab:reanalysis-main}
+\begin{tabular}{@{}lllrr@{}}
+\toprule
+Outcome & Survey weights & Estimator & Effect & 95\% CI \\
+\midrule
+DBP & Off & IPTW & $0.14$ & [$-0.81$, $1.10$] \\
+DBP & Off & Linear AIPW & $0.09$ & [$-0.98$, $1.33$] \\
+DBP & Off & Tree AIPW & $0.13$ & [$-0.92$, $1.39$] \\
+DBP & On & IPTW & $0.69$ & [$-1.01$, $2.39$] \\
+DBP & On & Linear AIPW & $0.57$ & [$-0.81$, $1.90$] \\
+DBP & On & Tree AIPW & $0.72$ & [$-0.76$, $1.95$] \\
+\midrule
+SBP & Off & IPTW & $-0.68$ & [$-1.77$, $0.41$] \\
+SBP & Off & Linear AIPW & $-0.71$ & [$-1.94$, $0.44$] \\
+SBP & Off & Tree AIPW & $-0.71$ & [$-1.92$, $0.46$] \\
+SBP & On & IPTW & $-0.25$ & [$-2.50$, $2.01$] \\
+SBP & On & Linear AIPW & $-0.40$ & [$-1.95$, $1.06$] \\
+SBP & On & Tree AIPW & $-0.38$ & [$-1.97$, $1.05$] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+The unweighted comparisons are similarly close: DBP estimates range from 0.09 to 0.14 mm Hg and SBP estimates from $-0.71$ to $-0.68$ mm Hg in this reference setting. All intervals include zero. Thus, adding outcome adjustment changes the estimated effects only modestly relative to their uncertainty. Agreement among the methods suggests limited sensitivity to these outcome-model choices, but does not establish a zero causal effect.
+
+\subsection{Sensitivity to propensity specification, capping, and survey weighting}
+
+Across the complete grid, adding propensity interactions changes matched estimates by at most 0.14 mm Hg in absolute value. These interactions change exposure probabilities and residual corrections, but a more flexible model does not necessarily improve covariate balance or reduce bias. Relative to matched IPTW specifications, the largest absolute change is 0.22 mm Hg for linear AIPW and 0.17 mm Hg for tree AIPW.
+
+Capping changes estimates by at most 0.27 mm Hg. Every capped-minus-uncapped change is positive: capping moves negative SBP estimates toward zero and increases positive DBP estimates. This reflects reduced influence of children with large treatment weights; it does not establish that the capped estimates are closer to the true effect.
+
+Table~\ref{tab:reanalysis-sensitivity} changes one choice at a time. Its reference is survey-weighted linear AIPW with the paper propensity model and no capping. Removing survey weights produces the largest shifts among these comparisons. Survey weighting affects both nuisance-model fitting and the distribution over which effects are averaged. Weighted and unweighted differences may therefore reflect unequal survey representation, treatment-effect heterogeneity, or model misspecification, rather than contradictory estimates of exactly the same target.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Changes from the reference linear AIPW estimate, in mm Hg. The reference uses survey weights, the paper propensity model, and no capping. Entries are differences in point estimates, not treatment effects or significance tests.}
+\label{tab:reanalysis-sensitivity}
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Change from reference & DBP & SBP \\
+\midrule
+Add propensity interactions & $-0.077$ & $-0.037$ \\
+Cap treatment weights & $+0.052$ & $+0.084$ \\
+Remove survey weighting & $-0.476$ & $-0.307$ \\
+Replace linear outcome model with tree & $+0.156$ & $+0.023$ \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Capping also reduces weight concentration. Using
+\begin{equation}
+\mathrm{ESS}=\frac{(\sum_i w_i)^2}{\sum_i w_i^2},
+\end{equation}
+the effective sample size rises from 341 to 350 for the survey-weighted paper propensity model and from 282 to 377 for the survey-weighted interaction model. The larger improvement in the latter indicates greater initial weight concentration. These ESS values are not design-adjusted sample sizes, and increasing ESS does not establish better balance or less bias.
+
+Across all survey-weighted specifications, DBP estimates range from 0.49 to 0.78 mm Hg and SBP estimates from $-0.52$ to $-0.10$ mm Hg. Without survey weighting, the corresponding ranges are 0.06 to 0.18 and $-0.76$ to $-0.52$ mm Hg. All 48 confidence intervals contain zero. The qualitative result is stable across the choices examined, although these are related analyses of the same children rather than independent replications.
+
+\subsection{Five-group propensity-score stratification}
+
+The second reanalysis compares propensity-score stratification with the paper's original IPTW analysis without survey weights. We retain the same unweighted logistic propensity model, sample, outcomes, and adjustment variables. Only the adjustment method changes: stratification replaces individual IPTW weights with within-group comparisons. We do not add survey weights, capping, or outcome regression.
+
+We divide fitted propensity scores at their pooled quintiles, keeping tied scores together. Group sizes therefore differ slightly. Within each group, the estimated effect is the exposed-minus-unexposed mean BP difference. We combine these using each group's share of the analytic sample:
+\begin{equation}
+\widehat\tau_{\mathrm{strat}}
+=\sum_{g=1}^{5}\frac{n_g}{n}
+\left(\overline Y_{1g}-\overline Y_{0g}\right).
+\end{equation}
+These propensity-score groups are distinct from the NHANES sampling strata. Every group contains both exposure levels (Table~\ref{tab:stratification-groups}), although group 1 contains only 26 exposed children, making that comparison less well supported than its total group size alone suggests.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Sample sizes within the five propensity-score groups. Groups are ordered from lowest to highest estimated exposure probability.}
+\label{tab:stratification-groups}
+\begin{tabular}{@{}rrrr@{}}
+\toprule
+Group & Total & Exposed & Unexposed \\
+\midrule
+1 & 220 & 26 & 194 \\
+2 & 195 & 47 & 148 \\
+3 & 207 & 63 & 144 \\
+4 & 187 & 71 & 116 \\
+5 & 200 & 110 & 90 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Stratification produces a DBP estimate of 0.06 mm Hg, compared with 0.14 under IPTW, and an SBP estimate of $-0.74$ mm Hg, compared with $-0.68$ (Table~\ref{tab:stratification-results}). The changes are $-0.08$ and $-0.06$ mm Hg. Both stratification intervals include zero and allow effects in either direction. Thus, replacing continuous propensity weighting with five groups produces similar overall estimates, without resolving their uncertainty.
+
+\begin{table}[htbp]
+\centering
+\small
+\caption{Unweighted IPTW versus five-group stratification. Effects and interval endpoints are in mm Hg. Stratification uses percentile intervals from 500 bootstrap samples that refit propensity scores and reconstruct groups.}
+\label{tab:stratification-results}
+\begin{tabular}{@{}llrr@{}}
+\toprule
+Outcome & Estimator & Effect & 95\% CI \\
+\midrule
+DBP & Paper IPTW & $0.14$ & [$-0.81$, $1.10$] \\
+DBP & Five-group stratification & $0.06$ & [$-0.99$, $1.58$] \\
+SBP & Paper IPTW & $-0.68$ & [$-1.77$, $0.41$] \\
+SBP & Five-group stratification & $-0.74$ & [$-1.79$, $0.57$] \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Balance and explanation of stratification differences}
+
+IPTW adjusts continuously using each child's estimated exposure probability, whereas stratification treats children within a score interval as comparable. Five broad groups may leave residual covariate differences. We therefore assess all 15 category indicators using the original pooled within-exposure-group standard deviations, held fixed across methods.
+
+The largest absolute standardized mean difference (SMD) falls from 0.500 before adjustment to 0.067 after IPTW and 0.111 after stratification (Figure~\ref{fig:reanalysis-balance}). Eight indicators exceed 0.1 before adjustment, compared with none after IPTW and one after stratification. This descriptive benchmark suggests that both adjustments improve aggregate balance, with IPTW achieving better aggregate balance by this measure.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{fig1_covariate_balance.pdf}
+\caption{Covariate balance in the unweighted comparison before adjustment, after IPTW, and after five-group stratification. Each point represents a category indicator standardized by its original pooled within-exposure-group standard deviation. Stratified differences are averaged using group sample shares before taking absolute values. The dashed line at 0.1 is a descriptive benchmark, not a formal test.}
+\label{fig:reanalysis-balance}
+\end{figure}
+
+The aggregate stratified SMD averages signed within-group differences, so imbalances in opposite directions can cancel. The largest absolute SMD within an individual group remains 0.632, substantially above the aggregate maximum. Five groups therefore do not eliminate measured imbalance within every group. This is an important qualification: similar BP estimates do not establish that stratification and IPTW remove the same amount of confounding, or that either removes unmeasured confounding.
+
+\subsection{Interpretation and limitations}
+
+Both reanalyses reinforce the replication's cautious qualitative conclusion. Estimated DBP effects are small and positive, while SBP effects are small and negative. Neither the original IPTW specification, AIPW extensions, nor five-group stratification provides precise evidence of a nonzero exposure effect. The consistency across methods suggests that the findings are not driven by one examined propensity specification, outcome model, or a small number of large treatment weights. It does not prove that the true effect is zero.
+
+Several limitations prevent a strong causal conclusion. Conditional exchangeability may fail because adjustment includes only age, sex, race/ethnicity, and poverty. Parental blood pressure, diet, activity, stress, and other household or environmental characteristics could affect both smoking exposure and child BP. Living with a smoker does not measure smoking intensity, duration, location, or the child's actual secondhand-smoke dose. Excluding children with missing exposure or BP may also introduce selection that the supplied survey weights do not correct.
+
+The statistical procedures have additional limitations. IPTW intervals condition on estimated treatment weights. The AIPW and stratification bootstraps resample children rather than preserving the NHANES stratified cluster design, and 500-draw endpoints contain Monte Carlo error. The tree is fitted and evaluated on the same observations without cross-fitting. Capped AIPW loses the usual propensity-model component of double robustness, while five-group stratification retains within-group imbalance. These reanalyses extend IPTW rather than introducing new g-computation or TMLE specifications.
+
+Overall, AIPW adds protection against misspecification of one nuisance model in untrimmed analyses, and stratification provides a separate way to compare children with similar exposure probabilities. Their agreement supports stability under the examined choices, but uncertainty and possible remaining confounding mean that these data do not distinguish a small causal effect from no effect.

@@ -1,0 +1,46 @@
+"covariate","method","smd","absolute_smd"
+"Sex: male","Before adjustment",0.176518582786144,0.176518582786144
+"Sex: female","Before adjustment",-0.176518582786144,0.176518582786144
+"Age: 8","Before adjustment",-0.0895319198948115,0.0895319198948115
+"Age: 9","Before adjustment",0.000297673185931567,0.000297673185931567
+"Age: 10","Before adjustment",0.0597127398400847,0.0597127398400847
+"Age: 11","Before adjustment",0.0247998775948099,0.0247998775948099
+"Race: Mexican American","Before adjustment",-0.214855204989437,0.214855204989437
+"Race: other Hispanic","Before adjustment",-0.19324598924526,0.19324598924526
+"Race: non-Hispanic White","Before adjustment",0.083280312216623,0.083280312216623
+"Race: non-Hispanic Black","Before adjustment",0.165999159414341,0.165999159414341
+"Race: other / multiracial","Before adjustment",0.0523473962289478,0.0523473962289478
+"Poverty: below","Before adjustment",0.409354745347013,0.409354745347013
+"Poverty: near","Before adjustment",0.0424770190181635,0.0424770190181635
+"Poverty: above","Before adjustment",-0.499999046095676,0.499999046095676
+"Poverty: unknown","Before adjustment",-0.137509194926878,0.137509194926878
+"Sex: male","IPTW",0.015568921465472,0.015568921465472
+"Sex: female","IPTW",-0.0155689214654787,0.0155689214654787
+"Age: 8","IPTW",-0.00908685568926713,0.00908685568926713
+"Age: 9","IPTW",-0.0103683621881621,0.0103683621881621
+"Age: 10","IPTW",-0.00433827483389255,0.00433827483389255
+"Age: 11","IPTW",0.023105533190823,0.023105533190823
+"Race: Mexican American","IPTW",0.0669583038848041,0.0669583038848041
+"Race: other Hispanic","IPTW",-0.0206883818431087,0.0206883818431087
+"Race: non-Hispanic White","IPTW",-2.56543686953816e-05,2.56543686953816e-05
+"Race: non-Hispanic Black","IPTW",0.006484015354974,0.006484015354974
+"Race: other / multiracial","IPTW",-0.0562714662677272,0.0562714662677272
+"Poverty: below","IPTW",-0.00362684604410882,0.00362684604410882
+"Poverty: near","IPTW",0.0130958927513091,0.0130958927513091
+"Poverty: above","IPTW",-0.0217597686583266,0.0217597686583266
+"Poverty: unknown","IPTW",0.0142954601458181,0.0142954601458181
+"Sex: male","Five-group stratification",0.00278312223830947,0.00278312223830947
+"Sex: female","Five-group stratification",-0.00278312223830943,0.00278312223830943
+"Age: 8","Five-group stratification",0.0033727486579513,0.0033727486579513
+"Age: 9","Five-group stratification",0.01471125910702,0.01471125910702
+"Age: 10","Five-group stratification",-0.0352047440271657,0.0352047440271657
+"Age: 11","Five-group stratification",0.0178568995669043,0.0178568995669043
+"Race: Mexican American","Five-group stratification",-0.0163566707638364,0.0163566707638364
+"Race: other Hispanic","Five-group stratification",0.000872175311839936,0.000872175311839936
+"Race: non-Hispanic White","Five-group stratification",0.000449376028334618,0.000449376028334618
+"Race: non-Hispanic Black","Five-group stratification",0.0486778680572136,0.0486778680572136
+"Race: other / multiracial","Five-group stratification",-0.04285186665765,0.04285186665765
+"Poverty: below","Five-group stratification",0.0426957647085983,0.0426957647085983
+"Poverty: near","Five-group stratification",0.027771556823157,0.027771556823157
+"Poverty: above","Five-group stratification",-0.110638935926819,0.110638935926819
+"Poverty: unknown","Five-group stratification",0.0280483121772753,0.0280483121772753

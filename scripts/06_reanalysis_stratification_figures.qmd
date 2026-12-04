@@ -1,0 +1,283 @@
+---
+title: "06_reanalysis_stratification_figures"
+format: html
+editor: visual
+---
+
+This file produces the figures for the **unweighted five-group stratification reanalysis**. Use Figures 1 and 2 in the main paper. Figures A1 and A2 provide additional diagnostics for the appendix. The main results and group-count tables are also exported as CSV files.
+
+All outputs are saved in `report/figures/stratification/`: vector PDFs for Overleaf, 300-dpi PNGs for preview, and `figure_captions.md` with captions and numerical interpretation. Render this file from RStudio, or run `quarto render scripts/06_reanalysis_stratification_figures.qmd` from the project root.
+
+## Packages
+
+```{r}
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+library(knitr)
+```
+
+## Run the Existing Stratification Analysis
+
+Reuse the analysis file so the plots always use its current models, five-group definitions, and 500-replication bootstrap. This reruns the bootstrap once per render. No additional outcome or propensity models are introduced.
+
+```{r}
+# Run this document with the scripts directory as the working directory
+analysis_file <- "05_causal_analysis_reanalysis_stratification.qmd"
+analysis_code <- tempfile(fileext = ".R")
+knitr::purl(analysis_file, output = analysis_code, quiet = TRUE)
+
+# Keep the analysis objects in their own environment
+analysis <- new.env(parent = globalenv())
+invisible(capture.output(sys.source(analysis_code, envir = analysis)))
+unlink(analysis_code)
+
+d <- analysis$stratified_data
+comparison <- analysis$comparison
+counts <- analysis$stratum_counts
+stopifnot(nrow(comparison) == 4L, nrow(counts) == 5L,
+          nrow(analysis$bootstrap_estimates) == 500L)
+```
+
+## Set Figure Style and Output Directory
+
+```{r}
+output_dir <- "../report/figures/stratification"
+dir.create(output_dir, recursive = TRUE, showWarnings = FALSE)
+
+paper_theme <- theme_minimal(base_size = 11) +
+  theme(
+    panel.grid.minor = element_blank(),
+    strip.text = element_text(face = "bold"),
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    plot.margin = margin(8, 12, 8, 8)
+  )
+
+save_figure <- function(plot, filename, width, height) {
+  ggsave(file.path(output_dir, paste0(filename, ".pdf")), plot,
+         width = width, height = height, device = "pdf", bg = "white")
+  ggsave(file.path(output_dir, paste0(filename, ".png")), plot,
+         width = width, height = height, dpi = 300, bg = "white")
+}
+```
+
+## Figure 1. Covariate Balance Before and After Adjustment
+
+Compare the same category indicators using the same original pooled standard deviations. For stratification, first calculate the exposed-minus-unexposed category proportion difference in each group, then average these **signed differences** using group sample shares and standardize. This matches the averaging used by the stratified effect estimator. Take absolute values only after averaging. Figure A2 separately checks whether imbalances cancel across groups.
+
+```{r}
+# Label every category of all four covariates
+category_labels <- list(
+  RIAGENDR = c("1" = "Sex: male", "2" = "Sex: female"),
+  RIDAGEYR = setNames(paste("Age:", 8:11), as.character(8:11)),
+  RIDRETH1 = c("1" = "Race: Mexican American", "2" = "Race: other Hispanic",
+               "3" = "Race: non-Hispanic White", "4" = "Race: non-Hispanic Black",
+               "5" = "Race: other / multiracial"),
+  poverty_cat = c("1" = "Poverty: below", "2" = "Poverty: near",
+                  "3" = "Poverty: above", "4" = "Poverty: unknown")
+)
+indicators <- lapply(names(category_labels), function(variable) {
+  f <- factor(d[[variable]])
+  x <- model.matrix(~ f - 1)
+  colnames(x) <- unname(category_labels[[variable]][levels(f)])
+  x
+})
+X <- do.call(cbind, indicators)
+stopifnot(!anyNA(colnames(X)), !anyDuplicated(colnames(X)))
+a <- d$smk_cat
+p1 <- colMeans(X[a == 1, , drop = FALSE])
+p0 <- colMeans(X[a == 0, , drop = FALSE])
+denominator <- sqrt((p1 * (1 - p1) + p0 * (1 - p0)) / 2)
+stopifnot(all(denominator > 0))
+
+# Unadjusted and IPTW-adjusted differences
+weighted_columns <- function(x, w) colSums(x * w) / sum(w)
+iptw_difference <- weighted_columns(X[a == 1, , drop = FALSE], d$iptw[a == 1]) -
+  weighted_columns(X[a == 0, , drop = FALSE], d$iptw[a == 0])
+
+# Within-group differences and sample-share-weighted aggregate
+within_difference <- sapply(levels(d$ps_group), function(g) {
+  i <- d$ps_group == g
+  colMeans(X[i & a == 1, , drop = FALSE]) -
+    colMeans(X[i & a == 0, , drop = FALSE])
+})
+group_share <- as.numeric(table(d$ps_group)) / nrow(d)
+strat_difference <- as.numeric(within_difference %*% group_share)
+
+# Independently verify stratification aggregation using subclass weights
+n_group <- ave(rep(1, nrow(d)), d$ps_group, FUN = sum)
+n_group_exposure <- ave(rep(1, nrow(d)), d$ps_group, a, FUN = sum)
+subclass_weight <- n_group / n_group_exposure
+check_difference <- weighted_columns(X[a == 1, , drop = FALSE], subclass_weight[a == 1]) -
+  weighted_columns(X[a == 0, , drop = FALSE], subclass_weight[a == 0])
+stopifnot(max(abs(check_difference - strat_difference)) < 1e-12)
+
+balance <- data.frame(
+  covariate = rep(colnames(X), 3),
+  method = rep(c("Before adjustment", "IPTW", "Five-group stratification"), each = ncol(X)),
+  smd = c((p1 - p0) / denominator, iptw_difference / denominator,
+          strat_difference / denominator)
+) %>%
+  mutate(
+    covariate = factor(covariate, levels = rev(colnames(X))),
+    method = factor(method, levels = c("Before adjustment", "IPTW", "Five-group stratification")),
+    absolute_smd = abs(smd)
+  )
+
+balance_plot <- ggplot(balance, aes(absolute_smd, covariate, color = method, shape = method)) +
+  geom_vline(xintercept = 0.1, linetype = 2, color = "grey55") +
+  geom_point(position = position_dodge(width = 0.5), size = 2.3) +
+  scale_color_manual(values = c("#777777", "#0072B2", "#D55E00")) +
+  scale_x_continuous(limits = c(0, NA), expand = expansion(mult = c(0.02, 0.08))) +
+  labs(x = "Absolute standardized mean difference", y = NULL) +
+  paper_theme
+save_figure(balance_plot, "fig1_covariate_balance", 8.5, 6.5)
+```
+
+```{r, echo=FALSE}
+#| fig-width: 8.5
+#| fig-height: 6.5
+#| fig-cap: "Covariate balance before adjustment, after IPTW, and after five-group stratification. Each point represents a category indicator, standardized by its original pooled within-exposure-group standard deviation. Stratified differences are averaged using group sample shares. The dashed line at 0.1 is a descriptive benchmark; low aggregate imbalance can conceal within-group differences (Figure A2)."
+balance_plot
+```
+
+## Figure 2. IPTW versus Stratification Effects
+
+Use the same four estimates and intervals as the comparison table in the analysis file. A common horizontal scale makes the two outcomes easy to compare.
+
+```{r}
+effect_data <- comparison %>%
+  mutate(method = factor(method, levels = c("Five-group stratification", "Paper IPTW")))
+effect_plot <- ggplot(effect_data, aes(estimate, method)) +
+  geom_vline(xintercept = 0, linetype = 2, color = "grey55") +
+  geom_errorbar(aes(xmin = ci_lower, xmax = ci_upper), orientation = "y", width = 0.12) +
+  geom_point(size = 2.8, color = "#0072B2") +
+  facet_wrap(~ outcome, nrow = 1) +
+  labs(x = "Exposure effect (mm Hg), with 95% confidence interval", y = NULL) +
+  paper_theme
+save_figure(effect_plot, "fig2_effect_comparison", 8.5, 3.4)
+```
+
+```{r, echo=FALSE}
+#| fig-width: 8.5
+#| fig-height: 3.4
+#| fig-cap: "Unweighted exposure effects for diastolic and systolic blood pressure. Both methods use the paper's logistic propensity model and the same analytic sample. IPTW uses the original model-based confidence intervals; stratification uses percentile intervals from 500 child-level bootstrap replications that refit scores and groups. Interval widths are not a direct efficiency comparison."
+effect_plot
+```
+
+## Figure A1. Propensity-Score Overlap and Quintile Boundaries
+
+This diagnostic shows how the five groups were constructed and whether both exposure groups cover similar score ranges. Histograms are normalized separately within exposure groups; sample counts appear in the exported group-count table.
+
+```{r}
+overlap_data <- d %>%
+  mutate(exposure = factor(smk_cat, levels = 0:1, labels = c("Unexposed", "Exposed")))
+boundaries <- quantile(d$propensity, probs = c(0.2, 0.4, 0.6, 0.8), names = FALSE)
+overlap_plot <- ggplot(overlap_data, aes(propensity)) +
+  geom_histogram(aes(y = after_stat(density)), binwidth = 0.025, boundary = 0,
+                 fill = "#56B4E9", color = "white") +
+  geom_vline(xintercept = boundaries, linetype = 2, color = "#444444") +
+  facet_wrap(~ exposure, ncol = 1) +
+  coord_cartesian(xlim = c(0, 1)) +
+  labs(x = "Estimated probability of household smoking exposure", y = "Density") +
+  paper_theme
+save_figure(overlap_plot, "figA1_propensity_overlap", 7.5, 4.8)
+```
+
+```{r, echo=FALSE}
+#| fig-width: 7.5
+#| fig-height: 4.8
+#| fig-cap: "Propensity-score distributions for unexposed and exposed children, normalized within each exposure group. Dashed lines mark pooled quintile boundaries. Tied scores stay together, so group sizes differ. Overlap is necessary for comparisons but does not establish covariate balance or absence of unmeasured confounding."
+overlap_plot
+```
+
+## Figure A2. Residual Imbalance within Each Group
+
+A low overall stratified SMD can result from opposite imbalances in different groups. The heatmap shows every within-group absolute SMD, using the same original standard deviations as Figure 1. It supports the limitations discussion about residual measured confounding.
+
+```{r}
+within_smd <- sweep(within_difference, 1, denominator, "/")
+within_balance <- as.data.frame(as.table(within_smd))
+names(within_balance) <- c("covariate", "group", "smd")
+within_balance <- within_balance %>%
+  mutate(covariate = factor(covariate, levels = rev(colnames(X))),
+         group = factor(group, levels = levels(d$ps_group)),
+         absolute_smd = abs(smd))
+within_plot <- ggplot(within_balance, aes(group, covariate, fill = absolute_smd)) +
+  geom_tile(color = "white") +
+  geom_text(aes(label = sprintf("%.2f", absolute_smd)), size = 3) +
+  scale_fill_gradient(low = "#F7FBFF", high = "#6BAED6", limits = c(0, NA),
+                      name = "Absolute SMD") +
+  labs(x = "Propensity-score group", y = NULL) +
+  paper_theme +
+  theme(panel.grid = element_blank(), legend.title = element_text())
+save_figure(within_plot, "figA2_within_group_balance", 7.5, 6.5)
+```
+
+```{r, echo=FALSE}
+#| fig-width: 7.5
+#| fig-height: 6.5
+#| fig-cap: "Absolute standardized mean differences for each category indicator within each propensity-score group. All cells use the original pooled within-exposure-group standard deviations. Residual imbalance within groups can persist even when the aggregate stratified balance in Figure 1 improves."
+within_plot
+```
+
+## Export Supporting Tables and Captions
+
+```{r}
+write.csv(comparison, file.path(output_dir, "effect_comparison.csv"), row.names = FALSE)
+write.csv(counts, file.path(output_dir, "group_counts.csv"), row.names = FALSE)
+write.csv(balance, file.path(output_dir, "covariate_balance.csv"), row.names = FALSE)
+write.csv(within_balance, file.path(output_dir, "within_group_balance.csv"), row.names = FALSE)
+
+# Save captions beside the PDFs for copying into Overleaf
+captions <- c(
+  "# Figures for the stratification reanalysis",
+  "",
+  "Use Figures 1 and 2 in the main paper. If space is tight, use the effect comparison table instead of Figure 2. Put A1 and A2 in the appendix. PDF files are vector graphics for Overleaf; PNG files are previews.",
+  "",
+  "## Figure 1: fig1_covariate_balance.pdf",
+  "Covariate balance before adjustment, after IPTW, and after five-group stratification. Points represent category indicators standardized by their original pooled within-exposure-group standard deviations. Stratified differences are averaged using group sample shares before taking absolute values. The dashed line at 0.1 is a descriptive benchmark, not a formal test. Low aggregate imbalance can conceal within-group differences (Figure A2).",
+  "",
+  "## Figure 2: fig2_effect_comparison.pdf",
+  "Unweighted exposure effects on diastolic and systolic blood pressure, in mm Hg. Points are estimates and bars are 95% confidence intervals. Both methods use the original logistic propensity model and the same sample. IPTW retains the paper's model-based intervals; stratification uses 500 bootstrap replications refitting scores and groups. Interval widths do not directly compare efficiency.",
+  "",
+  "## Figure A1: figA1_propensity_overlap.pdf",
+  "Estimated propensity-score distributions normalized within exposure groups. Dashed lines mark pooled quintile boundaries. Tied scores stay together. Score overlap does not by itself establish covariate balance.",
+  "",
+  "## Figure A2: figA2_within_group_balance.pdf",
+  "Absolute covariate SMDs within each propensity-score group, using the same original standard deviations as Figure 1. Residual imbalance can persist despite improvements in the aggregate stratified balance.",
+  "",
+  "## Numerical interpretation"
+)
+for (outcome_name in unique(comparison$outcome)) {
+  z <- comparison %>% filter(outcome == outcome_name)
+  iptw <- z %>% filter(method == "Paper IPTW")
+  strat <- z %>% filter(method == "Five-group stratification")
+  captions <- c(captions, sprintf(
+    "%s: IPTW %.2f (95%% CI %.2f to %.2f); stratification %.2f (95%% CI %.2f to %.2f) mm Hg. The stratified estimate changes by %+.2f mm Hg relative to IPTW.",
+    outcome_name, iptw$estimate, iptw$ci_lower, iptw$ci_upper,
+    strat$estimate, strat$ci_lower, strat$ci_upper, strat$estimate - iptw$estimate
+  ))
+}
+for (method_name in levels(balance$method)) {
+  z <- balance %>% filter(method == method_name)
+  captions <- c(captions, sprintf("%s: maximum aggregate absolute SMD %.3f; %d of %d category indicators exceed 0.1.",
+                                  method_name, max(z$absolute_smd),
+                                  sum(z$absolute_smd > 0.1), nrow(z)))
+}
+captions <- c(captions, sprintf(
+  "The largest within-group absolute SMD is %.3f. Similar exposure-effect estimates do not establish that five groups remove all measured confounding.",
+  max(within_balance$absolute_smd)
+))
+writeLines(captions, file.path(output_dir, "figure_captions.md"))
+
+# Verify every expected figure exists and has content
+figure_names <- c("fig1_covariate_balance", "fig2_effect_comparison",
+                  "figA1_propensity_overlap", "figA2_within_group_balance")
+figure_files <- unlist(lapply(figure_names, function(x) {
+  file.path(output_dir, paste0(x, c(".pdf", ".png")))
+}))
+stopifnot(all(file.exists(figure_files)), all(file.info(figure_files)$size > 0),
+          all(is.finite(balance$smd)), all(is.finite(within_balance$smd)))
+```
