@@ -351,7 +351,7 @@ for (m in seq_len(msize)) {
 ```{r}
 # Set bootstrap and Monte Carlo parameters
 set.seed(789)
-bsize <- 500
+bsize <- 10
 msize <- 250
 
 # Initialize storage vectors
@@ -486,7 +486,7 @@ for (m in seq_len(msize)) {
 ```{r}
 # Set bootstrap and Monte Carlo parameters
 set.seed(789)
-bsize <- 500
+bsize <- 10
 msize <- 250
 
 # Initialize storage vectors
@@ -621,7 +621,7 @@ for (m in seq_len(msize)) {
 ```{r}
 # Set bootstrap and Monte Carlo parameters
 set.seed(789)
-bsize <- 500
+bsize <- 10
 msize <- 250
 
 # Initialize storage vectors
@@ -760,7 +760,7 @@ for (m in seq_len(msize)) {
 ```{r}
 # Set bootstrap and Monte Carlo parameters
 set.seed(789)
-bsize <- 500
+bsize <- 10
 msize <- 250
 
 # Initialize storage vectors
@@ -868,7 +868,7 @@ W <- as.data.frame(cbind(
 
 # Set the seed and number of targeted bootstrap replications
 set.seed(789)
-bsize <- 500
+bsize <- 10
 ```
 
 ### Diastolic Blood Pressure Outcome
@@ -944,7 +944,7 @@ W_svy <- as.data.frame(cbind(
 
 # Set the seed and number of targeted bootstrap replications
 set.seed(789)
-bsize <- 500
+bsize <- 10
 ```
 
 As in the supplied code, `obsWeights` supplies the MEC weights to TMLE. The targeted bootstrap in `tmle()` does not incorporate the NHANES strata and PSU identifiers.
